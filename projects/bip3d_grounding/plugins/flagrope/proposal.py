@@ -22,9 +22,12 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from projects.bip3d_grounding.plugins.flagrope.core import (
-    FlagRoPECore,
-    proposal_flag_geometry,
+from projects.bip3d_grounding.plugins.flagrope.core import FlagRoPECore
+from projects.bip3d_grounding.plugins.flagrope.geometry import (
+    build_geometry_adapter,
+)
+from projects.bip3d_grounding.plugins.flagrope.uncertainty import (
+    build_uncertainty_adapter,
 )
 from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
     BBox3DAttentionContext,
@@ -49,7 +52,9 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
         scene_scale: float = 10.0,
         min_wavelength: float = 0.1,
         max_wavelength: float = 20.0,
-        use_pose_cf: bool = False,
+        geometry_adapter: dict | nn.Module | None = None,
+        uncertainty_adapter: dict | nn.Module | None = None,
+        use_pose_cf: bool | None = None,
         enabled: bool = True,
         **kwargs,
     ) -> None:
@@ -75,8 +80,16 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
         )
         self.proj_drop = nn.Dropout(proj_drop)
         self.attn_drop = attn_drop
-        self.scene_scale = scene_scale
-        self.use_pose_cf = use_pose_cf
+        if uncertainty_adapter is None and use_pose_cf is not None:
+            uncertainty_adapter = {
+                "type": "analytic_pose_cf" if use_pose_cf else "none"
+            }
+        self.geometry_adapter = build_geometry_adapter(
+            geometry_adapter, default_scene_scale=scene_scale
+        )
+        self.uncertainty_adapter = build_uncertainty_adapter(
+            uncertainty_adapter
+        )
         self.enabled = enabled
 
     def _baseline(
@@ -179,44 +192,105 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
             F.linear(value[:, :free_queries], value_weight, value_bias)
         )
 
-        # The external `extrinsic` field is a world-to-camera matrix.
         world_to_camera_mat = decoder_context.inputs["extrinsic"]
-        rays, points, camera_ids = proposal_flag_geometry(
-            decoder_context.anchors[:, :free_queries],
-            world_to_camera_mat,
-            scene_scale=self.scene_scale,
-        )
-        query_heads = self._apply_geometry(query_heads, rays, points)
-        pose_sigma = None
-        if self.use_pose_cf and "pose_noise_sigma" in decoder_context.inputs:
-            all_pose_sigma = decoder_context.inputs["pose_noise_sigma"]
-            pose_sigma = all_pose_sigma.gather(
-                1,
-                camera_ids.view(1, -1, 1).expand(query.shape[0], -1, 6),
+        num_cameras = world_to_camera_mat.shape[1]
+        if free_queries % num_cameras:
+            raise ValueError(
+                "free proposals must contain the same number per camera"
             )
-        key_heads = self._apply_geometry(
-            key_heads, rays, points, pose_sigma=pose_sigma
+        proposals_per_camera = free_queries // num_cameras
+        camera_ids = (
+            torch.arange(free_queries, device=query.device) % num_cameras
         )
+        geometry = self.geometry_adapter(
+            decoder_context.anchors[:, :free_queries, :3],
+            world_to_camera_mat,
+            camera_ids,
+        )
+        indices = torch.stack(
+            [
+                torch.nonzero(camera_ids == camera, as_tuple=False).flatten()
+                for camera in range(num_cameras)
+            ]
+        )
+        batch_size = query.shape[0]
+        query_index = indices.view(
+            1, num_cameras, 1, proposals_per_camera, 1
+        ).expand(batch_size, -1, self.num_heads, -1, self.head_dim)
+        grouped_queries = (
+            query_heads[:, None]
+            .expand(-1, num_cameras, -1, -1, -1)
+            .gather(3, query_index)
+        )
+        geometry_index = indices.view(1, num_cameras, proposals_per_camera, 1)
+        query_rays = geometry.rays.gather(
+            2, geometry_index.expand(batch_size, -1, -1, 6)
+        )
+        query_points = geometry.points.gather(
+            2, geometry_index.expand(batch_size, -1, -1, 3)
+        )
+        grouped_queries = self._apply_geometry(
+            grouped_queries, query_rays, query_points
+        )
+
+        ray_scale, point_scale = self.uncertainty_adapter.key_scales(
+            geometry,
+            decoder_context.inputs.get("pose_noise_sigma"),
+            self.ray_axes,
+            self.point_axes,
+        )
+        grouped_keys = key_heads[:, None].expand(-1, num_cameras, -1, -1, -1)
+        grouped_values = value_heads[:, None].expand_as(grouped_keys)
+        grouped_keys = self._apply_geometry(
+            grouped_keys,
+            geometry.rays,
+            geometry.points,
+            ray_scale=ray_scale,
+            point_scale=point_scale,
+        )
+
         mask = self._attention_mask(
             attn_mask,
             key_padding_mask,
-            batch_size=query.shape[0],
+            batch_size=batch_size,
             num_heads=self.num_heads,
             num_queries=free_queries,
-            dtype=query_heads.dtype,
-            device=query_heads.device,
+            dtype=grouped_queries.dtype,
+            device=grouped_queries.device,
         )
+        if mask is not None:
+            mask_index = indices.view(
+                1, num_cameras, 1, proposals_per_camera, 1
+            ).expand(
+                batch_size,
+                -1,
+                self.num_heads,
+                -1,
+                free_queries,
+            )
+            mask = (
+                mask[:, None]
+                .expand(-1, num_cameras, -1, -1, -1)
+                .gather(3, mask_index)
+            )
+            mask = mask.flatten(0, 1)
         output = F.scaled_dot_product_attention(
-            query_heads,
-            key_heads,
-            value_heads,
+            grouped_queries.flatten(0, 1),
+            grouped_keys.flatten(0, 1),
+            grouped_values.flatten(0, 1),
             attn_mask=mask,
             dropout_p=self.attn_drop if self.training else 0.0,
         )
-        output = output.transpose(1, 2).flatten(-2)
+        output = output.unflatten(0, (batch_size, num_cameras))
+        output = output.transpose(2, 3).flatten(-2)
         output = F.linear(
             output, self.attn.out_proj.weight, self.attn.out_proj.bias
         )
+        ordered_output = output.new_empty(
+            batch_size, free_queries, self.embed_dims
+        )
+        ordered_output[:, indices.flatten()] = output.flatten(1, 2)
+        output = ordered_output
         free_output = identity[:, :free_queries] + self.proj_drop(output)
         if free_queries == query.shape[1]:
             return free_output

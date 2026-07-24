@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-__all__ = ["FlagRoPECore", "proposal_flag_geometry"]
+__all__ = ["FlagRoPECore"]
 
 
 def _frequency_axes(
@@ -53,54 +53,6 @@ def _rotate_pairs(value: Tensor, phase: Tensor) -> Tensor:
     real = pairs[..., 0] * phase.cos() - pairs[..., 1] * phase.sin()
     imag = pairs[..., 0] * phase.sin() + pairs[..., 1] * phase.cos()
     return torch.stack((real, imag), dim=-1).flatten(-2)
-
-
-def proposal_flag_geometry(
-    anchors: Tensor,
-    world_to_camera_mat: Tensor,
-    *,
-    scene_scale: float,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Return Plucker rays, points, and camera IDs for proposal anchors.
-
-    ``InstanceBank.bbox_transform`` flattens ``[anchor, camera]`` with camera
-    as the fast-moving dimension, so proposal ``i`` belongs to camera
-    ``i % num_cameras``.
-
-    Args:
-        anchors: Proposal boxes with shape ``[B, N, D]`` and XYZ first.
-        world_to_camera_mat: External BIP3D ``extrinsic`` matrices with shape
-            ``[B, C, 4, 4]``.
-        scene_scale: Metres used to normalize points and Plucker moments.
-
-    Returns:
-        Plucker rays, normalized points, and source camera indices.
-    """
-
-    if anchors.ndim != 3 or world_to_camera_mat.ndim != 4:
-        raise ValueError(
-            "anchors and world_to_camera_mat must be [B,N,*] and [B,C,4,4]"
-        )
-    batch_size, num_queries = anchors.shape[:2]
-    num_cameras = world_to_camera_mat.shape[1]
-    camera_ids = torch.arange(num_queries, device=anchors.device) % num_cameras
-    camera_to_world_mat = torch.linalg.inv(
-        world_to_camera_mat.to(dtype=torch.float64)
-    ).to(dtype=anchors.dtype)
-    camera_centers = camera_to_world_mat[:, :, :3, 3]
-    selected_centers = camera_centers.gather(
-        1, camera_ids.view(1, -1, 1).expand(batch_size, -1, 3)
-    )
-    points = anchors[..., :3]
-    directions = F.normalize(points - selected_centers, dim=-1, eps=1e-8)
-    moments = torch.linalg.cross(
-        selected_centers / scene_scale, directions, dim=-1
-    )
-    return (
-        torch.cat((directions, moments), dim=-1),
-        points / scene_scale,
-        camera_ids,
-    )
 
 
 class FlagRoPECore(nn.Module):
@@ -174,59 +126,41 @@ class FlagRoPECore(nn.Module):
         rays: Tensor,
         points: Tensor,
         *,
-        pose_sigma: Tensor | None = None,
+        ray_scale: Tensor | None = None,
+        point_scale: Tensor | None = None,
     ) -> Tensor:
-        output = value.clone()
-        ray_start = self.num_content_heads
-        point_start = ray_start + self.num_ray_heads
-        if self.num_ray_heads:
-            phase = torch.einsum(
-                "bnd,kd->bnk", rays, self.ray_axes.to(rays)
-            ).unsqueeze(1)
-            output[:, ray_start:point_start] = _rotate_pairs(
-                output[:, ray_start:point_start], phase
-            )
-        if self.num_point_heads:
-            phase = torch.einsum(
-                "bnd,kd->bnk", points, self.point_axes.to(points)
-            ).unsqueeze(1)
-            output[:, point_start:] = _rotate_pairs(
-                output[:, point_start:], phase
-            )
-        if pose_sigma is not None:
-            output = self._apply_pose_cf(output, pose_sigma)
-        return output
+        """Rotate ``[..., H, N, D]`` heads with ``[..., N, G]`` geometry."""
 
-    def _apply_pose_cf(self, value: Tensor, pose_sigma: Tensor) -> Tensor:
+        if (
+            value.ndim < 4
+            or rays.shape[:-1] != value.shape[:-3] + value.shape[-2:-1]
+        ):
+            raise ValueError("geometry prefixes must match [...,H,N,D] heads")
         output = value.clone()
         ray_start = self.num_content_heads
         point_start = ray_start + self.num_ray_heads
-        rotation_sigma = pose_sigma[..., :3].square().sum(-1).sqrt()
-        translation_sigma = pose_sigma[..., 3:6].square().sum(-1).sqrt()
         if self.num_ray_heads:
-            axis_norm = self.ray_axes.norm(dim=-1).to(value)
-            split = self.ray_axes.shape[0] // 2
-            sigma = torch.cat(
-                (
-                    rotation_sigma[..., None].expand(-1, -1, split),
-                    translation_sigma[..., None].expand(
-                        -1, -1, self.ray_axes.shape[0] - split
-                    ),
-                ),
-                dim=-1,
+            phase = torch.einsum(
+                "...nd,kd->...nk", rays, self.ray_axes.to(rays)
+            ).unsqueeze(-3)
+            rotated = _rotate_pairs(
+                output[..., ray_start:point_start, :, :], phase
             )
-            decay = torch.exp(-0.5 * (sigma * axis_norm).square())
-            output[:, ray_start:point_start] *= decay.repeat_interleave(
-                2, dim=-1
-            ).unsqueeze(1)
+            if ray_scale is not None:
+                rotated = rotated * ray_scale.unsqueeze(-3).repeat_interleave(
+                    2, dim=-1
+                )
+            output[..., ray_start:point_start, :, :] = rotated
         if self.num_point_heads:
-            axis_norm = self.point_axes.norm(dim=-1).to(value)
-            decay = torch.exp(
-                -0.5 * (translation_sigma[..., None] * axis_norm).square()
-            )
-            output[:, point_start:] *= decay.repeat_interleave(
-                2, dim=-1
-            ).unsqueeze(1)
+            phase = torch.einsum(
+                "...nd,kd->...nk", points, self.point_axes.to(points)
+            ).unsqueeze(-3)
+            rotated = _rotate_pairs(output[..., point_start:, :, :], phase)
+            if point_scale is not None:
+                rotated = rotated * point_scale.unsqueeze(
+                    -3
+                ).repeat_interleave(2, dim=-1)
+            output[..., point_start:, :, :] = rotated
         return output
 
     @staticmethod

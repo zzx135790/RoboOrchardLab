@@ -23,7 +23,7 @@ from typing import Any, Mapping
 
 from accelerate import Accelerator
 
-WANDB_GROUP = "bip3d-scannet6-flagrope-pilot-v1"
+WANDB_GROUP = "bip3d-scannet6-flagrope-pilot-v2"
 WANDB_PROJECT = "tokenmap-flag-rope"
 
 __all__ = [

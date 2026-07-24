@@ -39,10 +39,13 @@ config.update(
             "num_content_heads": 4,
             "num_ray_heads": 2,
             "num_point_heads": 2,
-            "scene_scale": 10.0,
             "min_wavelength": 0.1,
             "max_wavelength": 20.0,
-            "use_pose_cf": False,
+            "geometry_adapter": {
+                "type": "query_frame",
+                "scene_scale": 10.0,
+            },
+            "uncertainty_adapter": {"type": "none"},
             "enabled": True,
         }
     },

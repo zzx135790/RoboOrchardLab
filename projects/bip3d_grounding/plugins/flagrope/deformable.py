@@ -196,6 +196,7 @@ class FlagRoPEDeformableFeatureAggregation(DeformableFeatureAggregation):
             anchor,
             metas["extrinsic"],
             camera_valid=camera_valid,
+            pose_sigma=metas.get("pose_noise_sigma"),
         )
         features = camera_group_weighted_sum(summaries, camera_prior)
         output = self.proj_drop(self.output_proj(features))

@@ -172,21 +172,24 @@ def _load_result(path: Path) -> dict[str, Any]:
     return evidence["result"]
 
 
+PILOT_ARMS = (
+    "baseline",
+    "proposal_flagrope",
+    "proposal_flagrope_pose_cf",
+)
+
+
 def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
-    """Aggregate exactly two arms and three paired seeds."""
+    """Aggregate three arms and three paired seeds for the v2 pilot."""
 
     runs = [_load_result(path.resolve()) for path in run_paths]
-    if len(runs) != 6:
-        raise ValueError(f"expected six result files, observed {len(runs)}")
+    if len(runs) != 9:
+        raise ValueError(f"expected nine result files, observed {len(runs)}")
     by_key = {(run["arm"], int(run["seed"])): run for run in runs}
-    expected = {
-        (arm, seed)
-        for arm in ("baseline", "proposal_flagrope")
-        for seed in (0, 1, 2)
-    }
+    expected = {(arm, seed) for arm in PILOT_ARMS for seed in (0, 1, 2)}
     if set(by_key) != expected:
         raise ValueError(
-            f"expected six arm/seed results, observed {sorted(by_key)}"
+            f"expected nine arm/seed results, observed {sorted(by_key)}"
         )
     shared_protocol_hashes = {run["shared_protocol_sha256"] for run in runs}
     panel_manifest_hashes = {run["panel_manifest_sha256"] for run in runs}
@@ -215,7 +218,7 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
             "all runs must share protocol, panel, checkpoint, and source "
             "provenance"
         )
-    for arm in ("baseline", "proposal_flagrope"):
+    for arm in PILOT_ARMS:
         arm_hashes = {
             run["arm_config_sha256"] for run in runs if run["arm"] == arm
         }
@@ -225,13 +228,18 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
     rows = []
     gains = []
     retention_gaps = []
+    cf_retention_gaps = []
+    cf_retention_improvements = []
     ap25_by_arm = {"baseline": [], "proposal_flagrope": []}
     wins = 0
+    cf_retention_wins = 0
     for seed in (0, 1, 2):
         baseline = by_key[("baseline", seed)]
         proposal = by_key[("proposal_flagrope", seed)]
+        pose_cf = by_key[("proposal_flagrope_pose_cf", seed)]
         baseline_ap25 = baseline["conditions"]["clean"]["headline"]["ap25"]
         proposal_ap25 = proposal["conditions"]["clean"]["headline"]["ap25"]
+        pose_cf_ap25 = pose_cf["conditions"]["clean"]["headline"]["ap25"]
         gain = proposal_ap25 - baseline_ap25
         gains.append(gain)
         wins += int(gain > 0)
@@ -243,6 +251,7 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
         proposal_retention = proposal["conditions"]["combined"][
             "ap25_retention"
         ]
+        pose_cf_retention = pose_cf["conditions"]["combined"]["ap25_retention"]
         retention_gap = (
             None
             if baseline_retention is None or proposal_retention is None
@@ -250,13 +259,31 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
         )
         if retention_gap is not None:
             retention_gaps.append(retention_gap)
+        cf_retention_gap = (
+            None
+            if baseline_retention is None or pose_cf_retention is None
+            else pose_cf_retention - baseline_retention
+        )
+        cf_improvement = (
+            None
+            if proposal_retention is None or pose_cf_retention is None
+            else pose_cf_retention - proposal_retention
+        )
+        if cf_retention_gap is not None:
+            cf_retention_gaps.append(cf_retention_gap)
+        if cf_improvement is not None:
+            cf_retention_improvements.append(cf_improvement)
+            cf_retention_wins += int(cf_improvement > 0)
         rows.append(
             {
                 "seed": seed,
                 "baseline_ap25": baseline_ap25,
                 "proposal_flagrope_ap25": proposal_ap25,
+                "proposal_flagrope_pose_cf_ap25": pose_cf_ap25,
                 "paired_gain": gain,
                 "combined_retention_gap": retention_gap,
+                "pose_cf_combined_retention_gap": cf_retention_gap,
+                "pose_cf_vs_deterministic_retention": cf_improvement,
             }
         )
 
@@ -268,6 +295,16 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
     median_gain = float(np.median(gains))
     median_retention_gap = (
         float(np.median(retention_gaps)) if len(retention_gaps) == 3 else None
+    )
+    median_cf_retention_gap = (
+        float(np.median(cf_retention_gaps))
+        if len(cf_retention_gaps) == 3
+        else None
+    )
+    median_cf_improvement = (
+        float(np.median(cf_retention_improvements))
+        if len(cf_retention_improvements) == 3
+        else None
     )
     promotion = {
         "wins_at_least_2_of_3": wins >= 2,
@@ -289,13 +326,22 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
             arm: next(
                 run["arm_config_sha256"] for run in runs if run["arm"] == arm
             )
-            for arm in ("baseline", "proposal_flagrope")
+            for arm in PILOT_ARMS
         },
         "paired_rows": rows,
         "wins": wins,
         "median_paired_gain": median_gain,
         "pooled_within_arm_mad": pooled_mad,
         "median_combined_retention_gap": median_retention_gap,
+        "pose_cf": {
+            "retention_wins_vs_deterministic": cf_retention_wins,
+            "median_combined_retention_gap_vs_baseline": (
+                median_cf_retention_gap
+            ),
+            "median_retention_improvement_vs_deterministic": (
+                median_cf_improvement
+            ),
+        },
         "promotion": promotion,
     }
 

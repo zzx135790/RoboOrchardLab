@@ -76,6 +76,10 @@ CONFIG_MODULES = {
     "proposal_flagrope": (
         "projects.bip3d_grounding.experiments.flagrope.configs.proposal_panel"
     ),
+    "proposal_flagrope_pose_cf": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "proposal_pose_cf_panel"
+    ),
 }
 
 

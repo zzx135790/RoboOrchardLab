@@ -40,6 +40,7 @@ from projects.bip3d_grounding.experiments.flagrope.configs import (
     baseline_panel,
     common,
     proposal_panel,
+    proposal_pose_cf_panel,
     stage2,
 )
 from projects.bip3d_grounding.plugins.flagrope.deformable import (
@@ -147,6 +148,12 @@ def test_arm_configs_replace_only_requested_decoder_components():
     assert proposal_panel.config["decoder_overrides"]["graph_model"][
         "type"
     ].endswith(":ProposalFlagRoPEAttention")
+    assert proposal_panel.config["decoder_overrides"]["graph_model"][
+        "uncertainty_adapter"
+    ] == {"type": "none"}
+    assert proposal_pose_cf_panel.config["decoder_overrides"]["graph_model"][
+        "uncertainty_adapter"
+    ] == {"type": "analytic_pose_cf"}
     assert "deformable_model" not in proposal_panel.config["decoder_overrides"]
     assert stage2.config["decoder_overrides"]["deformable_model"][
         "type"
@@ -709,14 +716,19 @@ def _write_managed_result(
     return run_dir
 
 
-def test_six_run_aggregation_applies_paired_promotion_gate(tmp_path):
+def test_nine_run_aggregation_applies_paired_promotion_gate(tmp_path):
     paths = []
     clean_ap25 = {
         "baseline": [0.20, 0.21, 0.19],
         "proposal_flagrope": [0.22, 0.20, 0.23],
+        "proposal_flagrope_pose_cf": [0.22, 0.20, 0.23],
     }
-    retention = {"baseline": 0.80, "proposal_flagrope": 0.81}
-    for arm in ("baseline", "proposal_flagrope"):
+    retention = {
+        "baseline": 0.80,
+        "proposal_flagrope": 0.81,
+        "proposal_flagrope_pose_cf": 0.84,
+    }
+    for arm in metrics.PILOT_ARMS:
         for seed in (0, 1, 2):
             paths.append(
                 _write_managed_result(
@@ -733,6 +745,10 @@ def test_six_run_aggregation_applies_paired_promotion_gate(tmp_path):
     assert report["wins"] == 2
     assert report["median_paired_gain"] == pytest.approx(0.02)
     assert report["median_combined_retention_gap"] == pytest.approx(0.01)
+    assert report["pose_cf"][
+        "median_retention_improvement_vs_deterministic"
+    ] == pytest.approx(0.03)
+    assert report["pose_cf"]["retention_wins_vs_deterministic"] == 3
     assert report["promotion"]["passed"]
 
     result_path = paths[0] / "metrics" / "result.json"
@@ -752,7 +768,7 @@ def test_aggregation_rejects_failed_or_dirty_managed_runs(tmp_path):
             ap25=0.2,
             retention=0.8,
         )
-        for arm in ("baseline", "proposal_flagrope")
+        for arm in metrics.PILOT_ARMS
         for seed in (0, 1, 2)
     ]
     status_path = paths[0] / "status.toml"

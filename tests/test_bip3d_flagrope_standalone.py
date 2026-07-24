@@ -108,12 +108,12 @@ def test_proposal_camera_routing_matches_instance_bank_flattening():
     extrinsic[:, :, 0, 3] = torch.tensor([0.0, 1.0, 2.0])
     anchors = torch.zeros(1, 6, 9)
     anchors[:, :, 2] = 3
-    rays, points, ids = proposal.proposal_flag_geometry(
-        anchors, extrinsic, scene_scale=10.0
-    )
+    layer = proposal.ProposalFlagRoPEAttention()
+    ids = torch.arange(anchors.shape[1]) % extrinsic.shape[1]
+    geometry = layer.geometry_adapter(anchors[..., :3], extrinsic, ids)
     assert ids.tolist() == [0, 1, 2, 0, 1, 2]
-    assert points.shape == (1, 6, 3)
-    assert not torch.equal(rays[:, 0], rays[:, 1])
+    assert geometry.points.shape == (1, 3, 6, 3)
+    assert not torch.equal(geometry.rays[:, 0, 0], geometry.rays[:, 0, 1])
 
 
 def test_dn_queries_use_baseline_branch_and_receive_gradients():
@@ -127,7 +127,9 @@ def test_dn_queries_use_baseline_branch_and_receive_gradients():
     output = flagged(
         query=query,
         query_pos=pos,
-        decoder_context=_context(anchors, num_free_queries=4),
+        decoder_context=_context(
+            anchors, inputs=_inputs(batch=1, cameras=2), num_free_queries=4
+        ),
     )
     expected_dn = baseline(
         query=query,
@@ -154,6 +156,27 @@ def test_camera_fusion_cpu_forward_and_masked_gradients():
     assert torch.isfinite(output).all()
     output.square().mean().backward()
     assert summaries.grad is not None and torch.isfinite(summaries.grad).all()
+
+
+def test_camera_fusion_fully_invalid_proposal_is_unchanged():
+    torch.manual_seed(13)
+    summaries = torch.randn(1, 2, 3, 32)
+    anchors = torch.randn(1, 2, 9)
+    extrinsic = torch.eye(4).repeat(1, 3, 1, 1)
+    fusion = camera.CameraFlagRoPEFusion(
+        embed_dims=32,
+        num_heads=4,
+        num_content_heads=2,
+        num_ray_heads=1,
+        num_point_heads=1,
+        gate_init=0.5,
+    )
+    camera_valid = torch.tensor([[[False, False, False], [True, True, True]]])
+
+    output = fusion(summaries, anchors, extrinsic, camera_valid)
+
+    torch.testing.assert_close(output[:, 0], summaries[:, 0])
+    assert torch.isfinite(output).all()
 
 
 def test_camera_softmax_decomposition_is_exact_and_differentiable():
