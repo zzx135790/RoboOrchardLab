@@ -32,6 +32,9 @@ from robo_orchard_lab.dataset.embodiedscan.embodiedscan_det_grounding_dataset im
     HEAD_LABELS,
     TAIL_LABELS,
 )
+from robo_orchard_lab.dataset.embodiedscan.metric_utils import (
+    merge_part_metrics,
+)
 from robo_orchard_lab.utils import as_sequence
 
 logger = logging.getLogger(__name__)
@@ -375,6 +378,7 @@ class DetMetric:
         area_split=None,
         gather_device: str = "cpu",
         share_dir: Optional[str] = None,
+        prefix_parts: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -401,6 +405,7 @@ class DetMetric:
         assert gather_device in ["cpu", "gpu"]
         self.gather_device = gather_device
         self.share_dir = share_dir
+        self.prefix_parts = prefix_parts
         self.reset()
 
     def reset(self):
@@ -426,6 +431,7 @@ class DetMetric:
             return None
 
         logger.info(f"number of results: {len(results)}")
+        part_metrics = []
         metric = {}
         for part in ("overall",) + self.eval_part:
             if part is None:
@@ -438,7 +444,7 @@ class DetMetric:
                 if len(ret) == 0:
                     continue
                 pred, gt = format_results(ret)
-            metric = eval_function(
+            part_metric = eval_function(
                 pred,
                 gt,
                 self.iou_thresholds,
@@ -447,7 +453,11 @@ class DetMetric:
                 area_split=self.area_split,
                 part=part,
             )
-        return metric
+            part_metrics.append((part, part_metric))
+            metric = part_metric
+        return (
+            merge_part_metrics(part_metrics) if self.prefix_parts else metric
+        )
 
     def gather_all_results(self, accelerator):
         if accelerator.num_processes == 1:

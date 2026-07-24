@@ -1,0 +1,585 @@
+# Project RoboOrchard
+#
+# Copyright (c) 2024-2026 Horizon Robotics. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+# implied. See the License for the specific language governing
+# permissions and limitations under the License.
+
+"""Run one managed arm/seed of the BIP3D ScanNet6 FlagRoPE pilot."""
+
+from __future__ import annotations
+import argparse
+import copy
+import json
+import logging
+import math
+import os
+import sys
+import time
+from contextlib import ExitStack
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Mapping
+
+import torch
+from accelerate import Accelerator
+from accelerate.utils import (
+    DataLoaderConfiguration,
+    InitProcessGroupKwargs,
+    ProjectConfiguration,
+    set_seed,
+)
+from safetensors.torch import load_model
+
+from projects.bip3d_grounding.experiments.flagrope import (
+    metrics as pilot_metrics,
+)
+from projects.bip3d_grounding.experiments.flagrope._tracking import (
+    initialize_wandb,
+    wandb_identity,
+)
+from projects.bip3d_grounding.experiments.flagrope.preflight import preflight
+from projects.bip3d_grounding.experiments.flagrope.prepare_panel import (
+    MANIFEST_PATH,
+)
+from projects.bip3d_grounding.experiments.flagrope.provenance import (
+    canonical_sha256,
+    file_sha256,
+    load_toml,
+    tree_sha256,
+)
+from projects.bip3d_grounding.train import MyBatchProcessor
+from robo_orchard_lab.dataset.collates import collate_batch_dict
+from robo_orchard_lab.dataset.embodiedscan.metrics import DetMetric
+from robo_orchard_lab.pipeline import SimpleTrainer
+from robo_orchard_lab.pipeline.hooks import (
+    LossTrackerConfig,
+    StatsMonitorConfig,
+)
+from robo_orchard_lab.utils import log_basic_config
+
+__all__ = ["build_launch_spec", "main"]
+
+CONFIG_MODULES = {
+    "baseline": (
+        "projects.bip3d_grounding.experiments.flagrope.configs.baseline_panel"
+    ),
+    "proposal_flagrope": (
+        "projects.bip3d_grounding.experiments.flagrope.configs.proposal_panel"
+    ),
+}
+
+
+def _configure_runtime(environment: Mapping[str, str]) -> dict[str, str]:
+    """Configure managed paths for JIT build tools and extension output."""
+
+    resolved = dict(environment)
+    python_bin = str(Path(sys.executable).resolve().parent)
+    path_entries = resolved.get("PATH", "").split(os.pathsep)
+    resolved["PATH"] = os.pathsep.join(
+        [python_bin, *(entry for entry in path_entries if entry != python_bin)]
+    )
+    torch_home = Path(resolved["TORCH_HOME"])
+    if not resolved.get("TORCH_EXTENSIONS_DIR"):
+        resolved["TORCH_EXTENSIONS_DIR"] = str(torch_home / "extensions")
+    os.environ.update(
+        {
+            "PATH": resolved["PATH"],
+            "TORCH_EXTENSIONS_DIR": resolved["TORCH_EXTENSIONS_DIR"],
+        }
+    )
+    return resolved
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+def _load_config(arm: str) -> tuple[dict[str, Any], Any, Any, Any]:
+    import importlib
+
+    module = importlib.import_module(CONFIG_MODULES[arm])
+    return (
+        copy.deepcopy(module.config),
+        module.build_model,
+        module.build_dataset,
+        module.build_optimizer,
+    )
+
+
+def _protocol(config: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "panel": "scannet6-v1",
+        "max_step": config["max_step"],
+        "batch_size": config["batch_size"],
+        "train_views": config["train_num_views"],
+        "val_views": config["val_num_views"],
+        "precision": "fp32",
+        "optimizer": "AdamW",
+        "learning_rates": {
+            "backbone": config["lr"] * 0.1,
+            "text_encoder": config["lr"] * 0.05,
+            "other": config["lr"],
+        },
+        "weight_decay": config["weight_decay"],
+        "lr_scheduler": config["lr_scheduler"],
+        "grad_clip_norm": 10.0,
+        "eval_steps": list(config["eval_steps"]),
+        "final_noise_conditions": config["final_noise_conditions"],
+    }
+
+
+def _arm_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "experiment_arm": config["experiment_arm"],
+        "decoder_overrides": config["decoder_overrides"],
+    }
+
+
+def _managed_source(artifact_dir: Path) -> dict[str, Any]:
+    manifest = load_toml(artifact_dir / "run.toml")
+    if manifest.get("owner") != "robo-orchard-lab":
+        raise RuntimeError(
+            "BIP3D pilot requires a robo-orchard-lab managed run"
+        )
+    if manifest.get("run_id") != artifact_dir.name:
+        raise RuntimeError("managed run ID does not match artifact directory")
+    git = manifest.get("git", {})
+    comparison = manifest.get("comparison", {})
+    if comparison.get("robo_orchard_lab_commit") != git.get("commit"):
+        raise RuntimeError("managed run source commit evidence does not match")
+    return {
+        "managed_run_id": manifest["run_id"],
+        "source_commit": git["commit"],
+        "source_dirty": git["dirty"],
+    }
+
+
+def build_launch_spec(
+    arm: str,
+    seed: int,
+    *,
+    smoke: bool,
+    environment: Mapping[str, str],
+) -> dict[str, Any]:
+    """Resolve config, provenance, output paths, and W&B identity."""
+
+    readiness = preflight(environment, require_runtime_paths=True)
+    if readiness["status"] != "ready":
+        raise RuntimeError(
+            "BIP3D ScanNet6 preflight failed: "
+            + json.dumps(readiness["checks"], sort_keys=True)
+        )
+    config, _, _, _ = _load_config(arm)
+    config.update(
+        seed=seed,
+        pose_noise_seed=1234,
+        data_root=environment["EMBODIEDSCAN_ROOT"],
+        checkpoint=environment["BIP3D_PRETRAINED_CHECKPOINT"],
+        bert_checkpoint=environment["BIP3D_BERT_CHECKPOINT"],
+        anchor_file=environment["BIP3D_ANCHOR_FILE"],
+    )
+    if smoke:
+        config.update(
+            train_ann_file="embodiedscan/embodiedscan_infos_train_smoke.pkl",
+            val_ann_file="embodiedscan/embodiedscan_infos_val_smoke.pkl",
+            train_num_views=1,
+            max_num_views=1,
+            val_num_views=1,
+            val_max_num_views=1,
+            max_step=1,
+            eval_steps=(0, 1),
+            final_noise_conditions={},
+        )
+    artifact_dir = Path(environment["WORKSPACE_ARTIFACT_DIR"])
+    checkpoint_path = Path(environment["BIP3D_PRETRAINED_CHECKPOINT"])
+    bert_path = Path(environment["BIP3D_BERT_CHECKPOINT"])
+    anchor_path = Path(environment["BIP3D_ANCHOR_FILE"])
+    source = _managed_source(artifact_dir)
+    shared_protocol = _protocol(config)
+    arm_config = _arm_config(config)
+    return {
+        **source,
+        "arm": arm,
+        "seed": seed,
+        "mode": "smoke" if smoke else "pilot",
+        "config": config,
+        "shared_protocol": shared_protocol,
+        "shared_protocol_sha256": canonical_sha256(
+            _json_safe(shared_protocol)
+        ),
+        "arm_config": arm_config,
+        "arm_config_sha256": canonical_sha256(_json_safe(arm_config)),
+        "resolved_config_sha256": canonical_sha256(_json_safe(config)),
+        "panel_manifest_sha256": file_sha256(MANIFEST_PATH),
+        "panel_fingerprint_sha256": readiness["panel"][
+            "panel_fingerprint_sha256"
+        ],
+        "detector_checkpoint_sha256": file_sha256(checkpoint_path),
+        "bert_checkpoint_sha256": tree_sha256(bert_path),
+        "anchor_file_sha256": file_sha256(anchor_path),
+        "artifact_dir": str(artifact_dir),
+        "wandb": wandb_identity(environment, arm, seed),
+    }
+
+
+def _make_dataloader(dataset, *, shuffle: bool):
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=1,
+        shuffle=shuffle,
+        num_workers=0,
+        pin_memory=shuffle,
+        collate_fn=collate_batch_dict,
+        persistent_workers=False,
+    )
+
+
+class _PanelTrainer(SimpleTrainer):
+    def __init__(
+        self,
+        *,
+        experiment_config: Mapping[str, Any],
+        condition_loaders: Mapping[str, Any],
+        metrics_dir: Path,
+        run_payload: dict[str, Any],
+        **kwargs,
+    ) -> None:
+        self.eval_steps = set(experiment_config["eval_steps"])
+        self.metrics_dir = metrics_dir
+        self.run_payload = run_payload
+        clean_loader = condition_loaders["clean"]
+        super().__init__(
+            val_dataloader=clean_loader,
+            metric=DetMetric(gather_device="cpu", prefix_parts=True),
+            **kwargs,
+        )
+        self.condition_loaders = {"clean": self.val_dataloader}
+        for name, loader in condition_loaders.items():
+            if name != "clean":
+                self.condition_loaders[name] = self.accelerator.prepare(loader)
+
+    @torch.no_grad()
+    def _evaluate_condition(self, name: str):
+        metric = DetMetric(
+            gather_device="cpu",
+            eval_part=("scannet",),
+            prefix_parts=True,
+        )
+        for batch in self.condition_loaders[name]:
+            model_outputs = self.model(batch)
+            metric.update(batch, model_outputs)
+        raw_results = list(metric.results)
+        values = metric.compute(accelerator=self.accelerator)
+        metric.reset()
+        return values, raw_results
+
+    @torch.no_grad()
+    def eval(self):
+        step = self.trainer_progress_state.global_step_id
+        if step not in self.eval_steps:
+            return None
+        training = self.model.training
+        self.model.eval()
+        torch.cuda.empty_cache()
+        condition_names = ["clean"]
+        if step == max(self.eval_steps):
+            condition_names.extend(
+                name for name in self.condition_loaders if name != "clean"
+            )
+        evaluation = {"step": step, "conditions": {}}
+        clean_results = None
+        for name in condition_names:
+            values, raw_results = self._evaluate_condition(name)
+            if values is None:
+                continue
+            condition = {"metrics": _json_safe(values)}
+            if name == "clean":
+                clean_results = raw_results
+            else:
+                if clean_results is None:
+                    raise RuntimeError("clean evaluation must precede noise")
+                condition["stability"] = pilot_metrics.prediction_stability(
+                    clean_results, raw_results
+                )
+            evaluation["conditions"][name] = condition
+            logged = {
+                f"eval/{name}/{key}": value
+                for key, value in values.items()
+                if isinstance(value, (int, float)) and math.isfinite(value)
+            }
+            stability = condition.get("stability", {})
+            logged.update(
+                {
+                    f"stability/{name}/{key}": value
+                    for key, value in stability.items()
+                    if isinstance(value, (int, float)) and math.isfinite(value)
+                }
+            )
+            self.accelerator.log(logged, step=step)
+        self.run_payload["evaluation_history"].append(evaluation)
+        if step == max(self.eval_steps):
+            self.run_payload["conditions"] = evaluation["conditions"]
+            pilot_metrics.add_condition_summaries(self.run_payload)
+        if self.accelerator.is_main_process:
+            path = self.metrics_dir / f"eval_step_{step:04d}.json"
+            path.write_text(
+                json.dumps(evaluation, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        torch.cuda.empty_cache()
+        self.model.train(training)
+        return evaluation
+
+
+def _condition_loaders(config, build_dataset):
+    _, clean_dataset = build_dataset(config, lazy_init=True)
+    loaders = {"clean": _make_dataloader(clean_dataset, shuffle=False)}
+    for name, noise in config["final_noise_conditions"].items():
+        noise_config = copy.deepcopy(config)
+        noise_config.update(noise)
+        noise_config["pose_noise_seed"] = 1234
+        _, noise_dataset = build_dataset(noise_config, lazy_init=True)
+        loaders[name] = _make_dataloader(noise_dataset, shuffle=False)
+    return loaders
+
+
+def _log_result_artifact(accelerator: Accelerator, paths: list[Path]) -> None:
+    import wandb
+
+    if not accelerator.is_main_process:
+        return
+    run = accelerator.get_tracker("wandb", unwrap=True)
+    artifact = wandb.Artifact(f"{run.id}-metrics", type="evaluation")
+    for path in paths:
+        artifact.add_file(str(path), name=path.name)
+    run.log_artifact(artifact)
+
+
+def _finish_tracking(accelerator: Accelerator, *, succeeded: bool) -> None:
+    """Finish W&B with a terminal code without masking an active failure."""
+
+    if succeeded:
+        accelerator.end_training()
+        return
+    try:
+        run = accelerator.get_tracker("wandb", unwrap=True)
+        run.finish(exit_code=1)
+    except Exception:
+        logging.exception("failed to mark the W&B run as failed")
+
+
+def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
+    artifact_dir = Path(spec["artifact_dir"])
+    metrics_dir = Path(environment["WORKSPACE_METRICS_DIR"])
+    logs_dir = Path(environment["WORKSPACE_LOG_DIR"])
+    set_seed(spec["seed"], device_specific=False)
+    accelerator = Accelerator(
+        cpu=False,
+        mixed_precision="no",
+        log_with="wandb",
+        step_scheduler_with_optimizer=False,
+        project_config=ProjectConfiguration(
+            project_dir=str(artifact_dir),
+            logging_dir=str(logs_dir),
+            automatic_checkpoint_naming=False,
+        ),
+        dataloader_config=DataLoaderConfiguration(use_seedable_sampler=True),
+        kwargs_handlers=[
+            InitProcessGroupKwargs(timeout=timedelta(seconds=7200))
+        ],
+    )
+    with ExitStack() as cleanup:
+        if accelerator.num_processes != 1:
+            raise RuntimeError(
+                "the ScanNet6 pilot supports exactly one process"
+            )
+        try:
+            receipt = initialize_wandb(
+                accelerator,
+                environment=environment,
+                arm=spec["arm"],
+                seed=spec["seed"],
+                config=_json_safe(spec),
+            )
+        except BaseException:
+            _finish_tracking(accelerator, succeeded=False)
+            raise
+        tracking_state = {"succeeded": False}
+        cleanup.callback(
+            lambda: _finish_tracking(
+                accelerator, succeeded=tracking_state["succeeded"]
+            )
+        )
+        resolved_config_path = artifact_dir / "resolved_config.json"
+        resolved_config_path.write_text(
+            json.dumps(_json_safe(spec), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+        config, build_model, build_dataset, build_optimizer = _load_config(
+            spec["arm"]
+        )
+        config.update(spec["config"])
+        started = time.monotonic()
+        model = build_model(config)
+        missing_keys, unexpected_keys = load_model(
+            model, config["checkpoint"], strict=False
+        )
+        load_report = {
+            "checkpoint": config["checkpoint"],
+            "checkpoint_sha256": spec["detector_checkpoint_sha256"],
+            "missing_keys": sorted(missing_keys),
+            "unexpected_keys": sorted(unexpected_keys),
+        }
+        load_report_path = artifact_dir / "checkpoint_load_report.json"
+        load_report_path.write_text(
+            json.dumps(load_report, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        if missing_keys or unexpected_keys:
+            mismatch = (
+                f"missing={len(missing_keys)}, "
+                f"unexpected={len(unexpected_keys)}"
+            )
+            raise RuntimeError(
+                "official BIP3D checkpoint is not structurally compatible: "
+                + mismatch
+            )
+
+        train_dataset, _ = build_dataset(config, lazy_init=True)
+        train_loader = _make_dataloader(train_dataset, shuffle=True)
+        condition_loaders = _condition_loaders(config, build_dataset)
+        optimizer, scheduler = build_optimizer(config, model)
+        run_payload = {
+            "managed_run_id": spec["managed_run_id"],
+            "source_commit": spec["source_commit"],
+            "source_dirty": spec["source_dirty"],
+            "arm": spec["arm"],
+            "seed": spec["seed"],
+            "mode": spec["mode"],
+            "shared_protocol_sha256": spec["shared_protocol_sha256"],
+            "arm_config_sha256": spec["arm_config_sha256"],
+            "resolved_config_sha256": spec["resolved_config_sha256"],
+            "panel_manifest_sha256": spec["panel_manifest_sha256"],
+            "panel_fingerprint_sha256": spec["panel_fingerprint_sha256"],
+            "detector_checkpoint_sha256": spec["detector_checkpoint_sha256"],
+            "bert_checkpoint_sha256": spec["bert_checkpoint_sha256"],
+            "anchor_file_sha256": spec["anchor_file_sha256"],
+            "wandb": receipt,
+            "evaluation_history": [],
+        }
+        trainer = _PanelTrainer(
+            experiment_config=config,
+            condition_loaders=condition_loaders,
+            metrics_dir=metrics_dir,
+            run_payload=run_payload,
+            model=model,
+            dataloader=train_loader,
+            optimizer=optimizer,
+            lr_scheduler=scheduler,
+            accelerator=accelerator,
+            grad_clip_mode="norm",
+            grad_max_norm=10,
+            batch_processor=MyBatchProcessor(need_backward=True),
+            hooks=[
+                StatsMonitorConfig(step_log_freq=config["step_log_freq"]),
+                LossTrackerConfig(
+                    step_log_freq=config["step_log_freq"], log_total_loss=True
+                ),
+            ],
+            max_step=config["max_step"],
+            step_eval_freq=50 if config["max_step"] > 1 else 1,
+            lr_scheduler_step_at="step",
+        )
+        trainer.eval()
+        trainer()
+        run_payload["runtime_seconds"] = time.monotonic() - started
+        run_payload["peak_cuda_memory_bytes"] = (
+            torch.cuda.max_memory_allocated()
+        )
+        clean = run_payload["conditions"]["clean"]["headline"]
+        accelerator.log(
+            {
+                "runtime/seconds": run_payload["runtime_seconds"],
+                "runtime/peak_cuda_memory_bytes": run_payload[
+                    "peak_cuda_memory_bytes"
+                ],
+            },
+            step=config["max_step"],
+        )
+        run = accelerator.get_tracker("wandb", unwrap=True)
+        run.summary.update(
+            {
+                "clean_ap25": clean["ap25"],
+                "clean_ap50": clean["ap50"],
+                "runtime_seconds": run_payload["runtime_seconds"],
+                "peak_cuda_memory_bytes": run_payload[
+                    "peak_cuda_memory_bytes"
+                ],
+            }
+        )
+        for condition_name, condition in run_payload["conditions"].items():
+            if condition_name != "clean":
+                run.summary[f"{condition_name}_ap25_retention"] = condition[
+                    "ap25_retention"
+                ]
+        result_path = metrics_dir / "result.json"
+        result_path.write_text(
+            json.dumps(_json_safe(run_payload), indent=2, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+        _log_result_artifact(
+            accelerator,
+            [
+                resolved_config_path,
+                load_report_path,
+                result_path,
+                MANIFEST_PATH,
+            ],
+        )
+        tracking_state["succeeded"] = True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--arm", choices=sorted(CONFIG_MODULES), required=True)
+    parser.add_argument("--seed", type=int, choices=(0, 1, 2), required=True)
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--check-only", action="store_true")
+    args = parser.parse_args(argv)
+    environment = _configure_runtime(os.environ)
+    spec = build_launch_spec(
+        args.arm,
+        args.seed,
+        smoke=args.smoke,
+        environment=environment,
+    )
+    if args.check_only:
+        print(json.dumps(_json_safe(spec), sort_keys=True))
+        return 0
+    log_basic_config(level=logging.INFO)
+    _run(spec, environment)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

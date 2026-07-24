@@ -34,6 +34,8 @@ config = dict(
     bert_checkpoint="./ckpt/bert-base-uncased",
     anchor_file="./anchor_files/embodiedscan_kmeans_det_cam_log_z-0.2-3.npy",
     data_root="./data/",
+    decoder_overrides={},
+    use_grid_mask=True,
 )
 
 if config["mode"] == "det":
@@ -106,6 +108,67 @@ def build_model(config):
     )
 
     embed_dims = config["embed_dims"]
+    graph_model = dict(
+        type=MultiheadAttention,
+        embed_dims=256,
+        num_heads=8,
+        batch_first=True,
+    )
+    deformable_model = dict(
+        type=DeformableFeatureAggregation,
+        embed_dims=256,
+        num_groups=8,
+        num_levels=4,
+        use_camera_embed=True,
+        with_depth=True,
+        min_depth=config.get("min_depth", 0.25),
+        max_depth=config.get("max_depth", 10),
+        kps_generator=dict(
+            type=SparseBox3DKeyPointsGenerator,
+            fix_scale=[
+                [0, 0, 0],
+                [0.45, 0, 0],
+                [-0.45, 0, 0],
+                [0, 0.45, 0],
+                [0, -0.45, 0],
+                [0, 0, 0.45],
+                [0, 0, -0.45],
+            ],
+            num_learnable_pts=9,
+        ),
+        with_value_proj=True,
+        filter_outlier=True,
+    )
+    decoder_overrides = config.get("decoder_overrides", {})
+    if not isinstance(decoder_overrides, dict):
+        raise TypeError("decoder_overrides must be a dictionary")
+    for name, component in (
+        ("graph_model", graph_model),
+        ("deformable_model", deformable_model),
+    ):
+        override = decoder_overrides.get(name, {})
+        if not isinstance(override, dict):
+            raise TypeError(f"decoder_overrides.{name} must be a dictionary")
+        component.update(override)
+
+    batch_transforms = [
+        dict(
+            type=BatchDepthProbGTGenerator,
+            min_depth=config.get("min_depth", 0.25),
+            max_depth=config.get("max_depth", 10),
+            num_depth=config.get("num_depth", 64),
+            origin_stride=4,
+            valid_threshold=0.0,
+            stride=(8, 16, 32, 64),
+        )
+    ]
+    if config.get("use_grid_mask", True):
+        batch_transforms.append(
+            dict(
+                type=GridMask,
+                apply_grid_mask_keys=["imgs", "depths"],
+            )
+        )
     model = BIP3D(
         cfg=BIP3DConfig(
             data_preprocessor=dict(
@@ -113,21 +176,7 @@ def build_model(config):
                 mean=[123.675, 116.28, 103.53],
                 std=[58.395, 57.12, 57.375],
                 channel_flip=True,
-                batch_transforms=[
-                    dict(
-                        type=BatchDepthProbGTGenerator,
-                        min_depth=config.get("min_depth", 0.25),
-                        max_depth=config.get("max_depth", 10),
-                        num_depth=config.get("num_depth", 64),
-                        origin_stride=4,
-                        valid_threshold=0.0,
-                        stride=(8, 16, 32, 64),
-                    ),
-                    dict(
-                        type=GridMask,
-                        apply_grid_mask_keys=["imgs", "depths"],
-                    ),
-                ],
+                batch_transforms=batch_transforms,
             ),
             embed_dims=embed_dims,
             backbone=dict(
@@ -263,12 +312,7 @@ def build_model(config):
                     embed_dims=256,
                     rot_dims=3,
                 ),
-                graph_model=dict(
-                    type=MultiheadAttention,
-                    embed_dims=256,
-                    num_heads=8,
-                    batch_first=True,
-                ),
+                graph_model=graph_model,
                 ffn=dict(
                     type=FFN,
                     embed_dims=256,
@@ -276,31 +320,7 @@ def build_model(config):
                     ffn_drop=0.0,
                 ),
                 norm_layer=dict(type=nn.LayerNorm, normalized_shape=256),
-                deformable_model=dict(
-                    type=DeformableFeatureAggregation,
-                    embed_dims=256,
-                    num_groups=8,
-                    num_levels=4,
-                    use_camera_embed=True,
-                    with_depth=True,
-                    min_depth=config.get("min_depth", 0.25),
-                    max_depth=config.get("max_depth", 10),
-                    kps_generator=dict(
-                        type=SparseBox3DKeyPointsGenerator,
-                        fix_scale=[
-                            [0, 0, 0],
-                            [0.45, 0, 0],
-                            [-0.45, 0, 0],
-                            [0, 0.45, 0],
-                            [0, -0.45, 0],
-                            [0, 0, 0.45],
-                            [0, 0, -0.45],
-                        ],
-                        num_learnable_pts=9,
-                    ),
-                    with_value_proj=True,
-                    filter_outlier=True,
-                ),
+                deformable_model=deformable_model,
                 text_cross_attn=dict(
                     type=MultiheadAttention,
                     embed_dims=256,
@@ -351,6 +371,9 @@ def build_model(config):
 def build_transform(config, detection=True):
     import copy
 
+    from robo_orchard_lab.dataset.embodiedscan.pose_noise import (
+        InjectPoseNoise,
+    )
     from robo_orchard_lab.dataset.embodiedscan.transforms import (
         CategoryGroundingDataPrepare,
         Format,
@@ -361,9 +384,11 @@ def build_transform(config, detection=True):
     z_range = [-0.2, 3]
     load_img_depth = dict(
         type=LoadMultiViewImageDepthFromFile,
-        num_views=1,
+        num_views=config.get("train_num_views", 1),
         max_num_views=config.get("max_num_views", 18),
-        sample_mode="random" if detection else "fix",
+        sample_mode=config.get(
+            "train_sample_mode", "random" if detection else "fix"
+        ),
         rotate_3rscan=True,
         load_img=True,
         load_depth=True,
@@ -373,14 +398,24 @@ def build_transform(config, detection=True):
             [0.0, 0.0, 1.0],
         ],
         dst_wh=(512, 512),
-        random_crop_range=((0, 0), (-0.05, 0.05)),
+        random_crop_range=config.get(
+            "train_random_crop_range", ((0, 0), (-0.05, 0.05))
+        ),
     )
 
     val_load_img_depth = copy.deepcopy(load_img_depth)
     val_load_img_depth.update(
+        num_views=config.get("val_num_views", 1),
         max_num_views=config.get("val_max_num_views", 50),
         sample_mode="fix",
         random_crop_range=None,
+    )
+    pose_noise = dict(
+        type=InjectPoseNoise,
+        rotation_sigma_rad=config.get("pose_rotation_sigma_rad", 0.0),
+        translation_sigma_m=config.get("pose_translation_sigma_m", 0.0),
+        seed=config.get("pose_noise_seed", 0),
+        deterministic_by_scan=config.get("pose_noise_deterministic", True),
     )
 
     category_grounding_data_prepare = dict(
@@ -410,23 +445,27 @@ def build_transform(config, detection=True):
     if detection:
         train_transforms = [
             load_img_depth,
+            pose_noise,
             category_grounding_data_prepare,
             # depth_prob_label_gen,
             format_data,
         ]
         val_transforms = [
             val_load_img_depth,
+            pose_noise,
             val_category_grounding_data_prepare,
             format_data,
         ]
     else:
         train_transforms = [
             load_img_depth,
+            pose_noise,
             # depth_prob_label_gen,
             format_data,
         ]
         val_transforms = [
             val_load_img_depth,
+            pose_noise,
             format_data,
         ]
     return train_transforms, val_transforms
@@ -460,6 +499,9 @@ def build_dataset(config, lazy_init=False):
             "data_version should in ['v1', 'v1-mini', 'v2'], "
             f"but got {config['data_version']}"
         )
+
+    train_ann_file = config.get("train_ann_file", train_ann_file)
+    val_ann_file = config.get("val_ann_file", val_ann_file)
 
     det_flag = "det" in config["mode"]
     if det_flag:
@@ -571,19 +613,24 @@ def build_optimizer(config, model):
             step_per_epoch = 32000
         total_step = step_per_epoch * config["max_epoch"]
 
-    lr_scheduler = optim.lr_scheduler.ChainedScheduler(
-        [
-            optim.lr_scheduler.LinearLR(
-                optimizer, start_factor=0.001, total_iters=500
-            ),
-            optim.lr_scheduler.MultiStepLR(
-                optimizer,
-                milestones=[
-                    int(total_step * 8 / 12),
-                    int(total_step * 11 / 12),
-                ],
-                gamma=0.1,
-            ),
-        ]
-    )
+    if config.get("lr_scheduler", "bip3d") == "constant":
+        lr_scheduler = optim.lr_scheduler.LambdaLR(
+            optimizer, lr_lambda=lambda _: 1.0
+        )
+    else:
+        lr_scheduler = optim.lr_scheduler.ChainedScheduler(
+            [
+                optim.lr_scheduler.LinearLR(
+                    optimizer, start_factor=0.001, total_iters=500
+                ),
+                optim.lr_scheduler.MultiStepLR(
+                    optimizer,
+                    milestones=[
+                        int(total_step * 8 / 12),
+                        int(total_step * 11 / 12),
+                    ],
+                    gamma=0.1,
+                ),
+            ]
+        )
     return optimizer, lr_scheduler

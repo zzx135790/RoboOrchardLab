@@ -1,0 +1,244 @@
+# Project RoboOrchard
+#
+# Copyright (c) 2024-2026 Horizon Robotics. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+# implied. See the License for the specific language governing
+# permissions and limitations under the License.
+
+"""Dependency-light tests for the BIP3D FlagRoPE experiment adapters."""
+
+from __future__ import annotations
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).parents[1]
+
+
+def _load(relative: str, name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+proposal = _load(
+    "projects/bip3d_grounding/plugins/flagrope/proposal.py",
+    "flagrope_proposal_standalone",
+)
+camera = _load(
+    "projects/bip3d_grounding/plugins/flagrope/camera.py",
+    "flagrope_camera_standalone",
+)
+decomposition = _load(
+    "projects/bip3d_grounding/plugins/flagrope/_decomposition.py",
+    "flagrope_decomposition_standalone",
+)
+metric_utils = _load(
+    "robo_orchard_lab/dataset/embodiedscan/metric_utils.py",
+    "flagrope_metric_utils_standalone",
+)
+pose_noise = _load(
+    "robo_orchard_lab/dataset/embodiedscan/pose_noise.py",
+    "flagrope_pose_noise_standalone",
+)
+
+from robo_orchard_lab.models.bip3d.grounding_decoder.context import (  # noqa: E402
+    BBox3DAttentionContext,
+)
+
+
+def _inputs(batch=2, cameras=3):
+    extrinsic = torch.eye(4).repeat(batch, cameras, 1, 1)
+    extrinsic[:, :, 0, 3] = torch.arange(cameras).float()
+    return {
+        "extrinsic": extrinsic,
+        "pose_noise_sigma": torch.zeros(batch, cameras, 6),
+    }
+
+
+def _context(anchors, *, inputs=None, num_free_queries=None):
+    return BBox3DAttentionContext(
+        anchors=anchors,
+        inputs=_inputs(batch=anchors.shape[0]) if inputs is None else inputs,
+        num_free_queries=num_free_queries,
+    )
+
+
+def test_disabled_proposal_attention_is_exact_upstream_mha():
+    torch.manual_seed(4)
+    layer = proposal.ProposalFlagRoPEAttention(enabled=False)
+    query = torch.randn(2, 7, 256)
+    query_pos = torch.randn_like(query)
+    mask = torch.zeros(7, 7, dtype=torch.bool)
+    mask[2, 5] = True
+    expected = (
+        layer.attn(
+            (query + query_pos).transpose(0, 1),
+            (query + query_pos).transpose(0, 1),
+            query.transpose(0, 1),
+            attn_mask=mask,
+            need_weights=False,
+        )[0].transpose(0, 1)
+        + query
+    )
+    actual = layer(
+        query=query,
+        query_pos=query_pos,
+        attn_mask=mask,
+        decoder_context=_context(torch.randn(2, 7, 9)),
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+def test_proposal_camera_routing_matches_instance_bank_flattening():
+    extrinsic = torch.eye(4).repeat(1, 3, 1, 1)
+    extrinsic[:, :, 0, 3] = torch.tensor([0.0, 1.0, 2.0])
+    anchors = torch.zeros(1, 6, 9)
+    anchors[:, :, 2] = 3
+    rays, points, ids = proposal.proposal_flag_geometry(
+        anchors, extrinsic, scene_scale=10.0
+    )
+    assert ids.tolist() == [0, 1, 2, 0, 1, 2]
+    assert points.shape == (1, 6, 3)
+    assert not torch.equal(rays[:, 0], rays[:, 1])
+
+
+def test_dn_queries_use_baseline_branch_and_receive_gradients():
+    torch.manual_seed(8)
+    flagged = proposal.ProposalFlagRoPEAttention()
+    baseline = proposal.ProposalFlagRoPEAttention(enabled=False)
+    baseline.load_state_dict(flagged.state_dict())
+    query = torch.randn(1, 6, 256, requires_grad=True)
+    pos = torch.randn_like(query)
+    anchors = torch.randn(1, 6, 9)
+    output = flagged(
+        query=query,
+        query_pos=pos,
+        decoder_context=_context(anchors, num_free_queries=4),
+    )
+    expected_dn = baseline(
+        query=query,
+        query_pos=pos,
+        decoder_context=_context(anchors),
+    )[:, 4:]
+    torch.testing.assert_close(output[:, 4:], expected_dn)
+    output.square().mean().backward()
+    assert query.grad is not None and torch.isfinite(query.grad).all()
+
+
+def test_camera_fusion_cpu_forward_and_masked_gradients():
+    torch.manual_seed(12)
+    summaries = torch.randn(2, 4, 3, 256, requires_grad=True)
+    anchors = torch.randn(2, 4, 9)
+    extrinsic = torch.eye(4).repeat(2, 3, 1, 1)
+    extrinsic[:, :, 0, 3] = torch.tensor([0.0, 1.0, 2.0])
+    camera_valid = torch.tensor(
+        [[[True, False, True]] * 4, [[True, True, False]] * 4]
+    )
+    fusion = camera.CameraFlagRoPEFusion(gate_init=0.1)
+    output = fusion(summaries, anchors, extrinsic, camera_valid)
+    assert output.shape == summaries.shape
+    assert torch.isfinite(output).all()
+    output.square().mean().backward()
+    assert summaries.grad is not None and torch.isfinite(summaries.grad).all()
+
+
+def test_camera_softmax_decomposition_is_exact_and_differentiable():
+    torch.manual_seed(2)
+    logits = torch.randn(2, 4, 3, 2, 5, 8, requires_grad=True)
+    within, prior, recomposed = (
+        decomposition.decompose_camera_attention_logits(logits)
+    )
+    expected = logits.flatten(2, 4).softmax(dim=2).reshape_as(logits)
+    torch.testing.assert_close(recomposed, expected, rtol=1e-5, atol=1e-6)
+    assert torch.allclose(within.sum(dim=(3, 4)), torch.ones_like(prior))
+    assert torch.allclose(prior.sum(dim=2), torch.ones_like(prior.sum(dim=2)))
+    recomposed.square().mean().backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_camera_softmax_decomposition_handles_a_fully_masked_camera():
+    logits = torch.randn(1, 2, 3, 2, 4, 2)
+    logits[:, :, 1] = float("-inf")
+    _, prior, recomposed = decomposition.decompose_camera_attention_logits(
+        logits
+    )
+    expected = logits.flatten(2, 4).softmax(dim=2).reshape_as(logits)
+    torch.testing.assert_close(recomposed, expected)
+    assert torch.equal(prior[:, :, 1], torch.zeros_like(prior[:, :, 1]))
+
+
+def test_zero_pose_noise_is_bit_identical_and_nonzero_noise_is_aligned():
+    clean = np.eye(4, dtype=np.float32)[None].repeat(3, axis=0)
+    clean[:, 0, 3] = np.arange(3)
+    source = {"scan_id": "scan-a", "extrinsic": clean.copy()}
+    result = pose_noise.InjectPoseNoise()(source)
+    np.testing.assert_array_equal(result["extrinsic"], clean)
+    np.testing.assert_array_equal(result["extrinsic_clean"], clean)
+    assert np.all(result["pose_noise_sigma"] == 0)
+
+    noisy = pose_noise.InjectPoseNoise(
+        rotation_sigma_rad=0.1,
+        translation_sigma_m=0.2,
+        seed=9,
+    )({"scan_id": "scan-a", "extrinsic": clean.copy()})
+    assert not np.array_equal(noisy["extrinsic"], clean)
+    np.testing.assert_array_equal(noisy["extrinsic_clean"], clean)
+    np.testing.assert_allclose(
+        noisy["extrinsic"] @ np.linalg.inv(noisy["extrinsic"]),
+        np.eye(4)[None].repeat(3, axis=0),
+        atol=1e-5,
+    )
+
+
+def test_rotation_only_pose_noise_preserves_camera_centers():
+    camera_to_world = np.eye(4, dtype=np.float64)[None].repeat(3, axis=0)
+    camera_to_world[:, :3, 3] = np.array(
+        [[3.0, -2.0, 1.0], [-4.0, 5.0, 2.0], [1.5, 2.5, -3.0]]
+    )
+    clean = np.linalg.inv(camera_to_world).astype(np.float32)
+
+    noisy = pose_noise.InjectPoseNoise(
+        rotation_sigma_rad=0.1,
+        translation_sigma_m=0.0,
+        seed=11,
+    )({"scan_id": "rotation-only", "extrinsic": clean.copy()})
+
+    noisy_centers = np.linalg.inv(noisy["extrinsic"].astype(np.float64))[
+        :, :3, 3
+    ]
+    np.testing.assert_allclose(
+        noisy_centers, camera_to_world[:, :3, 3], rtol=0, atol=1e-6
+    )
+
+
+def test_metric_parts_are_prefixed_and_merged():
+    merged = metric_utils.merge_part_metrics(
+        [("overall", {"mAP": 0.2}), ("scannet", {"mAP": 0.3})]
+    )
+    assert merged == {"Overall/mAP": 0.2, "ScanNet/mAP": 0.3}
+
+
+def test_smoke_config_selects_two_scene_annotations(monkeypatch):
+    config_dir = ROOT / "projects" / "bip3d_grounding"
+    monkeypatch.syspath_prepend(str(config_dir))
+    smoke = _load(
+        "projects/bip3d_grounding/config_bip3d_flagrope_det_smoke.py",
+        "config_bip3d_flagrope_det_smoke_test",
+    )
+    assert smoke.config["train_ann_file"].endswith("train_smoke.pkl")
+    assert smoke.config["val_ann_file"].endswith("val_smoke.pkl")
+    assert smoke.config["num_workers"] == 0

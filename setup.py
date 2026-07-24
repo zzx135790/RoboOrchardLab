@@ -215,6 +215,7 @@ if __name__ == "__main__":
         "cloudpickle",
         "pyzstd",
         "websockets>=10.0",
+        "tomli>=2; python_version < '3.11'",
         # metric
         "torchmetrics>=1.6",
         "datasets>=4.0.0",

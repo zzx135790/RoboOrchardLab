@@ -1,0 +1,787 @@
+# Project RoboOrchard
+#
+# Copyright (c) 2024-2026 Horizon Robotics. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+# implied. See the License for the specific language governing
+# permissions and limitations under the License.
+
+"""Boundary tests for the managed BIP3D ScanNet6 FlagRoPE pilot."""
+
+from __future__ import annotations
+import hashlib
+import json
+import pickle
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+from projects.bip3d_grounding.experiments.flagrope import (
+    metrics,
+    prepare_panel,
+    run_pilot,
+)
+from projects.bip3d_grounding.experiments.flagrope._tracking import (
+    WANDB_GROUP,
+    initialize_wandb,
+    wandb_identity,
+)
+from projects.bip3d_grounding.experiments.flagrope.configs import (
+    baseline_panel,
+    common,
+    proposal_panel,
+    stage2,
+)
+from projects.bip3d_grounding.plugins.flagrope.deformable import (
+    FlagRoPEDeformableFeatureAggregation,
+)
+from projects.bip3d_grounding.plugins.flagrope.proposal import (
+    ProposalFlagRoPEAttention,
+)
+from robo_orchard_lab.dataset.embodiedscan import metrics as detection_metrics
+from robo_orchard_lab.models.bip3d.grounding_decoder.bbox3d_decoder import (
+    BBox3DDecoder,
+)
+from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
+    BBox3DAttentionContext,
+)
+from robo_orchard_lab.models.bip3d.grounding_decoder.deformable_aggregation import (  # noqa: E501
+    DeformableFeatureAggregation,
+)
+from robo_orchard_lab.models.layers.transformer_layers import (
+    MultiheadAttention,
+)
+
+
+class _InstanceBank(nn.Module):
+    embed_dims = 4
+
+    def get(self, batch_size, inputs):
+        return (
+            torch.zeros(batch_size, 3, self.embed_dims),
+            torch.zeros(batch_size, 3, 9),
+        )
+
+
+class _CapturingAttention(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.context = None
+
+    def forward(self, query, *, decoder_context, **kwargs):
+        self.context = decoder_context
+        return query
+
+
+class _Refine(nn.Module):
+    def forward(self, instance_feature, anchor, anchor_embed, **kwargs):
+        classification = instance_feature.new_zeros(
+            instance_feature.shape[:2] + (1,)
+        )
+        return anchor, classification
+
+
+class _TextAttention(nn.Module):
+    def forward(self, query, **kwargs):
+        return query
+
+
+def test_decoder_forwards_method_neutral_attention_context():
+    decoder = BBox3DDecoder.__new__(BBox3DDecoder)
+    nn.Module.__init__(decoder)
+    attention = _CapturingAttention()
+    decoder.instance_bank = _InstanceBank()
+    decoder.anchor_encoder = nn.Linear(9, 4, bias=False)
+    decoder.sampler = None
+    decoder.post_processor = nn.Identity()
+    decoder.operation_order = ["gnn", "text_cross_attn", "refine"]
+    decoder.layers = nn.ModuleList([attention, _TextAttention(), _Refine()])
+    decoder.norm = nn.Identity()
+    decoder.look_forward_twice = True
+    decoder.eval()
+    inputs = {"extrinsic": torch.eye(4).reshape(1, 1, 4, 4)}
+
+    decoder(
+        [torch.zeros(1, 4, 2, 2)],
+        text_dict={
+            "embedded": torch.zeros(1, 2, 4),
+            "text_token_mask": torch.ones(1, 2, dtype=torch.bool),
+        },
+        inputs=inputs,
+    )
+
+    assert isinstance(attention.context, BBox3DAttentionContext)
+    assert attention.context.inputs is inputs
+    assert attention.context.anchors.shape == (1, 3, 9)
+    assert attention.context.num_free_queries is None
+
+
+def test_proposal_plugin_preserves_upstream_attention_state_keys():
+    upstream = MultiheadAttention(
+        embed_dims=256, num_heads=8, batch_first=True
+    )
+    plugin = ProposalFlagRoPEAttention()
+
+    assert plugin.state_dict().keys() == upstream.state_dict().keys()
+    plugin.load_state_dict(upstream.state_dict(), strict=True)
+
+
+def test_arm_configs_replace_only_requested_decoder_components():
+    assert common.config["decoder_overrides"] == {}
+    assert baseline_panel.config["decoder_overrides"] == {}
+    assert proposal_panel.config["decoder_overrides"] == {
+        "graph_model": proposal_panel.config["decoder_overrides"][
+            "graph_model"
+        ]
+    }
+    assert proposal_panel.config["decoder_overrides"]["graph_model"][
+        "type"
+    ].endswith(":ProposalFlagRoPEAttention")
+    assert "deformable_model" not in proposal_panel.config["decoder_overrides"]
+    assert stage2.config["decoder_overrides"]["deformable_model"][
+        "type"
+    ].endswith(":FlagRoPEDeformableFeatureAggregation")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_stage2_zero_gate_matches_six_upstream_dat_layers():
+    torch.manual_seed(21)
+    device = torch.device("cuda")
+    common_kwargs = {
+        "embed_dims": 16,
+        "num_groups": 4,
+        "num_levels": 1,
+        "num_cams": 2,
+        "with_value_proj": True,
+        "filter_outlier": False,
+    }
+    baseline_layers = nn.ModuleList()
+    plugin_layers = nn.ModuleList()
+    for _ in range(6):
+        baseline = DeformableFeatureAggregation(**common_kwargs).to(device)
+        plugin = FlagRoPEDeformableFeatureAggregation(
+            **common_kwargs,
+            flagrope={
+                "enabled": True,
+                "num_content_heads": 4,
+                "num_ray_heads": 2,
+                "num_point_heads": 2,
+                "gate_init": 0.0,
+            },
+        ).to(device)
+        plugin.load_state_dict(baseline.state_dict(), strict=False)
+        baseline.eval()
+        plugin.eval()
+        baseline_layers.append(baseline)
+        plugin_layers.append(plugin)
+
+    instance = torch.randn(1, 3, 16, device=device)
+    plugin_instance = instance.clone()
+    anchor = torch.tensor([[[0.5, 0.5, 2.0]] * 3], device=device)
+    anchor_embed = torch.randn_like(instance)
+    feature = torch.randn(1, 2, 4, 16, device=device)
+    baseline_features = [
+        feature.clone(),
+        torch.tensor([[2, 2]], device=device, dtype=torch.long),
+        torch.tensor([0], device=device, dtype=torch.long),
+    ]
+    plugin_features = [item.clone() for item in baseline_features]
+    projection = torch.eye(4, device=device).reshape(1, 1, 4, 4)
+    projection = projection.repeat(1, 2, 1, 1)
+    metas = {
+        "projection_mat": projection,
+        "extrinsic": projection.clone(),
+    }
+
+    for baseline, plugin in zip(baseline_layers, plugin_layers, strict=True):
+        instance = baseline(
+            instance, anchor, anchor_embed, baseline_features, metas
+        )
+        plugin_instance = plugin(
+            plugin_instance, anchor, anchor_embed, plugin_features, metas
+        )
+        torch.testing.assert_close(
+            plugin_instance, instance, rtol=1e-5, atol=1e-6
+        )
+        torch.testing.assert_close(
+            plugin_features[0], baseline_features[0], rtol=1e-6, atol=1e-7
+        )
+
+
+def test_detection_metric_part_prefixing_is_opt_in(monkeypatch):
+    monkeypatch.setattr(
+        detection_metrics,
+        "format_results",
+        lambda results: (results, results),
+    )
+    monkeypatch.setattr(
+        detection_metrics,
+        "eval_function",
+        lambda *args, part, **kwargs: {"mAP": len(part)},
+    )
+
+    class Accelerator:
+        is_main_process = True
+        num_processes = 1
+
+    upstream = detection_metrics.DetMetric(eval_part=())
+    prefixed = detection_metrics.DetMetric(eval_part=(), prefix_parts=True)
+    upstream.results = prefixed.results = [{"scan_id": "scannet/fixture"}]
+
+    assert upstream.compute(Accelerator()) == {"mAP": len("overall")}
+    assert prefixed.compute(Accelerator()) == {"Overall/mAP": len("overall")}
+
+
+def _panel_fixture(dataset_root: Path) -> dict:
+    scenes = []
+    records = {"train": [], "val": []}
+    for index in range(6):
+        split = "train" if index < 4 else "val"
+        scene_id = f"scene{index:04d}_00"
+        sens_payload = f"sens-{scene_id}".encode()
+        sens_path = (
+            dataset_root / "scannet" / "scans" / scene_id / f"{scene_id}.sens"
+        )
+        sens_path.parent.mkdir(parents=True, exist_ok=True)
+        sens_path.write_bytes(sens_payload)
+        posed_root = dataset_root / "scannet" / "posed_images" / scene_id
+        posed_root.mkdir(parents=True)
+        for filename in (
+            "00000.jpg",
+            "00000.png",
+            "00000.txt",
+            "intrinsic.txt",
+            "depth_intrinsic.txt",
+        ):
+            (posed_root / filename).write_text("fixture\n", encoding="utf-8")
+        records[split].append(
+            {
+                "sample_idx": f"scannet/{scene_id}",
+                "images": [
+                    {
+                        "img_path": (
+                            f"scannet/posed_images/{scene_id}/00000.jpg"
+                        ),
+                        "depth_path": (
+                            f"scannet/posed_images/{scene_id}/00000.png"
+                        ),
+                    }
+                ],
+            }
+        )
+        scenes.append(
+            {
+                "scene_id": scene_id,
+                "split": split,
+                "sens_bytes": len(sens_payload),
+                "sens_sha256": hashlib.sha256(sens_payload).hexdigest(),
+            }
+        )
+    annotations = {}
+    annotation_root = dataset_root / "embodiedscan"
+    annotation_root.mkdir()
+    for split in ("train", "val"):
+        source = annotation_root / f"{split}.pkl"
+        with source.open("wb") as handle:
+            pickle.dump(
+                {
+                    "metainfo": {"split": split},
+                    "data_list": [
+                        {"sample_idx": f"other/{split}"},
+                        *reversed(records[split]),
+                    ],
+                },
+                handle,
+            )
+        annotations[split] = {
+            "source": f"embodiedscan/{split}.pkl",
+            "output": f"embodiedscan/{split}_panel.pkl",
+            "smoke_output": f"embodiedscan/{split}_smoke.pkl",
+        }
+    return {
+        "schema_version": 1,
+        "panel_id": "fixture-panel",
+        "annotations": annotations,
+        "scenes": scenes,
+    }
+
+
+def test_panel_filtering_preserves_manifest_order_and_builds_smoke(tmp_path):
+    manifest = _panel_fixture(tmp_path)
+
+    report = prepare_panel._filter_annotations(manifest, tmp_path)
+    validation = prepare_panel.validate_panel(manifest, tmp_path)
+
+    assert report["train"]["panel"]["records"] == 4
+    assert report["val"]["panel"]["records"] == 2
+    assert report["train"]["smoke"]["records"] == 1
+    assert validation["status"] == "ready"
+    assert len(validation["panel_fingerprint_sha256"]) == 64
+    for split, annotation in manifest["annotations"].items():
+        with (tmp_path / annotation["output"]).open("rb") as handle:
+            panel = pickle.load(handle)
+        with (tmp_path / annotation["smoke_output"]).open("rb") as handle:
+            smoke = pickle.load(handle)
+        expected_ids = [
+            f"scannet/{scene['scene_id']}"
+            for scene in manifest["scenes"]
+            if scene["split"] == split
+        ]
+        assert [
+            item["sample_idx"] for item in panel["data_list"]
+        ] == expected_ids
+        assert [item["sample_idx"] for item in smoke["data_list"]] == [
+            expected_ids[0]
+        ]
+
+
+def test_panel_validation_rejects_extra_records_and_same_size_sens_drift(
+    tmp_path,
+):
+    manifest = _panel_fixture(tmp_path)
+    prepare_panel._filter_annotations(manifest, tmp_path)
+    train_path = tmp_path / manifest["annotations"]["train"]["output"]
+    with train_path.open("rb") as handle:
+        train = pickle.load(handle)
+    train["data_list"].append({"sample_idx": "scannet/extra"})
+    with train_path.open("wb") as handle:
+        pickle.dump(train, handle)
+    with pytest.raises(RuntimeError, match="annotation IDs"):
+        prepare_panel.validate_panel(manifest, tmp_path)
+
+    prepare_panel._filter_annotations(manifest, tmp_path)
+    scene = manifest["scenes"][0]
+    sens_path = (
+        tmp_path
+        / "scannet"
+        / "scans"
+        / scene["scene_id"]
+        / f"{scene['scene_id']}.sens"
+    )
+    sens_path.write_bytes(b"x" * scene["sens_bytes"])
+    with pytest.raises(RuntimeError, match=".sens hash"):
+        prepare_panel.validate_panel(manifest, tmp_path)
+
+
+def test_panel_fingerprint_changes_with_consumed_frame_content(tmp_path):
+    manifest = _panel_fixture(tmp_path)
+    prepare_panel._filter_annotations(manifest, tmp_path)
+    before = prepare_panel.validate_panel(manifest, tmp_path)
+    scene_id = manifest["scenes"][0]["scene_id"]
+    frame = tmp_path / "scannet" / "posed_images" / scene_id / "00000.jpg"
+    frame.write_text("changed fixture\n", encoding="utf-8")
+
+    after = prepare_panel.validate_panel(manifest, tmp_path)
+
+    assert (
+        after["panel_fingerprint_sha256"] != before["panel_fingerprint_sha256"]
+    )
+
+
+def test_scene_download_retries_and_removes_failed_attempt_temp(
+    tmp_path, monkeypatch
+):
+    dataset_root = tmp_path / "dataset"
+    downloader = tmp_path / "download-scannet.py"
+    downloader.write_text("# fixture\n", encoding="utf-8")
+    scene_id = "scene0000_00"
+    expected_payload = b"complete-sens"
+    calls = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        scene_root = dataset_root / "scannet" / "scans" / scene_id
+        scene_root.mkdir(parents=True, exist_ok=True)
+        if calls == 1:
+            (scene_root / "tmp-partial").write_bytes(b"partial")
+            raise prepare_panel.subprocess.CalledProcessError(1, args[0])
+        (scene_root / f"{scene_id}.sens").write_bytes(expected_payload)
+
+    monkeypatch.setattr(prepare_panel.subprocess, "run", fake_run)
+    prepare_panel._download_missing_scenes(
+        {
+            "scenes": [
+                {
+                    "scene_id": scene_id,
+                    "sens_bytes": len(expected_payload),
+                    "sens_sha256": hashlib.sha256(
+                        expected_payload
+                    ).hexdigest(),
+                }
+            ]
+        },
+        dataset_root,
+        downloader,
+    )
+
+    assert calls == 2
+    assert not (
+        dataset_root / "scannet" / "scans" / scene_id / "tmp-partial"
+    ).exists()
+
+
+def test_wandb_identity_is_derived_from_managed_run(tmp_path):
+    artifact_dir = (tmp_path / "run-123").resolve()
+    wandb_dir = artifact_dir / "wandb"
+    wandb_dir.mkdir(parents=True)
+
+    identity = wandb_identity(
+        {
+            "WORKSPACE_ARTIFACT_DIR": str(artifact_dir),
+            "WANDB_DIR": str(wandb_dir),
+        },
+        "proposal_flagrope",
+        2,
+    )
+
+    assert identity["group"] == WANDB_GROUP
+    assert identity["name"] == "proposal_flagrope-seed2"
+    assert identity["id"] == "bip3d-run-123"
+    assert identity["mode"] == "online"
+    assert identity["resume"] == "never"
+
+
+def test_required_wandb_initialization_failure_is_explicit(tmp_path):
+    artifact_dir = (tmp_path / "run-123").resolve()
+    wandb_dir = artifact_dir / "wandb"
+    wandb_dir.mkdir(parents=True)
+
+    class FailingAccelerator:
+        def init_trackers(self, *args, **kwargs):
+            raise ConnectionError("offline")
+
+    with pytest.raises(RuntimeError, match="required W&B run failed"):
+        initialize_wandb(
+            FailingAccelerator(),
+            environment={
+                "WORKSPACE_ARTIFACT_DIR": str(artifact_dir),
+                "WANDB_DIR": str(wandb_dir),
+            },
+            arm="baseline",
+            seed=0,
+            config={},
+        )
+
+
+def test_runner_marks_partially_initialized_wandb_failure_nonzero(
+    tmp_path, monkeypatch
+):
+    class Run:
+        def __init__(self):
+            self.exit_codes = []
+
+        def finish(self, exit_code=None):
+            self.exit_codes.append(exit_code)
+
+    class FakeAccelerator:
+        instance = None
+
+        def __init__(self, *args, **kwargs):
+            self.num_processes = 1
+            self.ended = False
+            self.run = Run()
+            type(self).instance = self
+
+        def get_tracker(self, name, unwrap=False):
+            assert (name, unwrap) == ("wandb", True)
+            return self.run
+
+        def end_training(self):
+            self.ended = True
+
+    def fail_tracking(*args, **kwargs):
+        raise RuntimeError("tracking failed")
+
+    monkeypatch.setattr(run_pilot, "Accelerator", FakeAccelerator)
+    monkeypatch.setattr(run_pilot, "initialize_wandb", fail_tracking)
+    artifact_dir = tmp_path / "artifact"
+    metrics_dir = artifact_dir / "metrics"
+    logs_dir = artifact_dir / "logs"
+    for path in (artifact_dir, metrics_dir, logs_dir):
+        path.mkdir(exist_ok=True)
+    with pytest.raises(RuntimeError, match="tracking failed"):
+        run_pilot._run(
+            {
+                "config": {},
+                "artifact_dir": str(artifact_dir),
+                "seed": 0,
+                "arm": "baseline",
+            },
+            {
+                "WORKSPACE_METRICS_DIR": str(metrics_dir),
+                "WORKSPACE_LOG_DIR": str(logs_dir),
+            },
+        )
+    assert not FakeAccelerator.instance.ended
+    assert FakeAccelerator.instance.run.exit_codes == [1]
+
+
+def test_runner_marks_initialized_wandb_failure_nonzero():
+    class Run:
+        def __init__(self):
+            self.exit_codes = []
+
+        def finish(self, exit_code=None):
+            self.exit_codes.append(exit_code)
+
+    class Accelerator:
+        def __init__(self):
+            self.run = Run()
+            self.ended = False
+
+        def get_tracker(self, name, unwrap=False):
+            assert (name, unwrap) == ("wandb", True)
+            return self.run
+
+        def end_training(self):
+            self.ended = True
+
+    accelerator = Accelerator()
+
+    run_pilot._finish_tracking(accelerator, succeeded=False)
+
+    assert accelerator.run.exit_codes == [1]
+    assert not accelerator.ended
+
+
+def test_runtime_configuration_uses_current_environment_and_torch_cache(
+    tmp_path, monkeypatch
+):
+    torch_home = tmp_path / "torch"
+    torch_home.mkdir()
+    monkeypatch.setenv("PATH", run_pilot.os.environ.get("PATH", ""))
+    monkeypatch.setenv(
+        "TORCH_EXTENSIONS_DIR",
+        run_pilot.os.environ.get("TORCH_EXTENSIONS_DIR", ""),
+    )
+
+    configured = run_pilot._configure_runtime(
+        {
+            "PATH": "/usr/bin",
+            "TORCH_HOME": str(torch_home),
+            "TORCH_EXTENSIONS_DIR": "",
+        }
+    )
+
+    assert configured["PATH"].split(":")[0] == str(
+        Path(run_pilot.sys.executable).resolve().parent
+    )
+    assert configured["TORCH_EXTENSIONS_DIR"] == str(torch_home / "extensions")
+    assert run_pilot.os.environ["PATH"] == configured["PATH"]
+    assert (
+        run_pilot.os.environ["TORCH_EXTENSIONS_DIR"]
+        == configured["TORCH_EXTENSIONS_DIR"]
+    )
+
+    custom_extensions = tmp_path / "custom-extensions"
+    configured = run_pilot._configure_runtime(
+        {
+            "PATH": "/usr/bin",
+            "TORCH_HOME": str(torch_home),
+            "TORCH_EXTENSIONS_DIR": str(custom_extensions),
+        }
+    )
+    assert configured["TORCH_EXTENSIONS_DIR"] == str(custom_extensions)
+
+
+def test_prediction_stability_uses_same_class_hungarian_matches(monkeypatch):
+    monkeypatch.setattr(
+        metrics,
+        "compute_iou3d",
+        lambda clean, noisy: torch.tensor([[0.8, 0.1], [0.2, 0.7]]),
+    )
+    clean = [
+        {
+            "scan_id": "scene-a",
+            "bboxes_3d": torch.tensor(
+                [
+                    [0.0, 0.0, 0.0, 1, 1, 1, 0, 0, 0],
+                    [2, 0, 0, 1, 1, 1, 0, 0, 0],
+                ]
+            ),
+            "labels_3d": torch.tensor([1, 2]),
+            "scores_3d": torch.tensor([0.9, 0.8]),
+        }
+    ]
+    noisy = [
+        {
+            "scan_id": "scene-a",
+            "bboxes_3d": torch.tensor(
+                [
+                    [0.1, 0.0, 0.0, 1, 1, 1, 0, 0, 0],
+                    [2.2, 0, 0, 1, 1, 1, 0, 0, 0],
+                ]
+            ),
+            "labels_3d": torch.tensor([1, 2]),
+            "scores_3d": torch.tensor([0.85, 0.7]),
+        }
+    ]
+
+    stability = metrics.prediction_stability(clean, noisy)
+
+    assert stability["top100_matches"] == 2
+    assert stability["top100_same_class_match_rate"] == 1.0
+    assert stability["matched_center_drift_m"] == pytest.approx(0.15)
+    assert stability["matched_abs_score_change"] == pytest.approx(0.075)
+
+
+def _write_managed_result(
+    root: Path,
+    *,
+    arm: str,
+    seed: int,
+    ap25: float,
+    retention: float,
+) -> Path:
+    run_id = f"{arm}-{seed}"
+    run_dir = root / run_id
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True)
+    commit = "a" * 40
+    (run_dir / "run.toml").write_text(
+        "\n".join(
+            (
+                f'run_id = "{run_id}"',
+                'owner = "robo-orchard-lab"',
+                "[git]",
+                f'commit = "{commit}"',
+                'branch = "research/test"',
+                'common_dir = "/tmp/git"',
+                "dirty = false",
+                "[comparison]",
+                f'robo_orchard_lab_commit = "{commit}"',
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "status.toml").write_text(
+        "\n".join(
+            (
+                'status = "completed"',
+                f'run_id = "{run_id}"',
+                "exit_code = 0",
+                'finished_at = "2026-07-22T00:00:00+00:00"',
+                'manifest_path = "run.toml"',
+                'stdout_path = "stdout.log"',
+                'stderr_path = "stderr.log"',
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    (metrics_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "managed_run_id": run_id,
+                "source_commit": commit,
+                "source_dirty": False,
+                "arm": arm,
+                "seed": seed,
+                "mode": "pilot",
+                "shared_protocol_sha256": "protocol",
+                "arm_config_sha256": f"config-{arm}",
+                "resolved_config_sha256": f"resolved-{arm}-{seed}",
+                "panel_manifest_sha256": "manifest",
+                "panel_fingerprint_sha256": "panel",
+                "detector_checkpoint_sha256": "detector",
+                "bert_checkpoint_sha256": "bert",
+                "anchor_file_sha256": "anchor",
+                "conditions": {
+                    "clean": {"headline": {"ap25": ap25}},
+                    "combined": {"ap25_retention": retention},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_six_run_aggregation_applies_paired_promotion_gate(tmp_path):
+    paths = []
+    clean_ap25 = {
+        "baseline": [0.20, 0.21, 0.19],
+        "proposal_flagrope": [0.22, 0.20, 0.23],
+    }
+    retention = {"baseline": 0.80, "proposal_flagrope": 0.81}
+    for arm in ("baseline", "proposal_flagrope"):
+        for seed in (0, 1, 2):
+            paths.append(
+                _write_managed_result(
+                    tmp_path,
+                    arm=arm,
+                    seed=seed,
+                    ap25=clean_ap25[arm][seed],
+                    retention=retention[arm],
+                )
+            )
+
+    report = metrics.aggregate_runs(paths)
+
+    assert report["wins"] == 2
+    assert report["median_paired_gain"] == pytest.approx(0.02)
+    assert report["median_combined_retention_gap"] == pytest.approx(0.01)
+    assert report["promotion"]["passed"]
+
+    result_path = paths[0] / "metrics" / "result.json"
+    smoke = json.loads(result_path.read_text(encoding="utf-8"))
+    smoke["mode"] = "smoke"
+    result_path.write_text(json.dumps(smoke), encoding="utf-8")
+    with pytest.raises(ValueError, match="formal pilot results only"):
+        metrics.aggregate_runs(paths)
+
+
+def test_aggregation_rejects_failed_or_dirty_managed_runs(tmp_path):
+    paths = [
+        _write_managed_result(
+            tmp_path,
+            arm=arm,
+            seed=seed,
+            ap25=0.2,
+            retention=0.8,
+        )
+        for arm in ("baseline", "proposal_flagrope")
+        for seed in (0, 1, 2)
+    ]
+    status_path = paths[0] / "status.toml"
+    status_path.write_text(
+        status_path.read_text(encoding="utf-8")
+        .replace('status = "completed"', 'status = "failed"')
+        .replace("exit_code = 0", 'failure_stage = "process"\nexit_code = 9'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="completed managed runs"):
+        metrics.aggregate_runs(paths)
+
+    status_path.write_text(
+        status_path.read_text(encoding="utf-8")
+        .replace('status = "failed"', 'status = "completed"')
+        .replace('failure_stage = "process"\n', "")
+        .replace("exit_code = 9", "exit_code = 0"),
+        encoding="utf-8",
+    )
+    manifest_path = paths[0] / "run.toml"
+    manifest_path.write_text(
+        manifest_path.read_text(encoding="utf-8").replace(
+            "dirty = false", "dirty = true"
+        ),
+        encoding="utf-8",
+    )
+    result_path = paths[0] / "metrics" / "result.json"
+    dirty_result = json.loads(result_path.read_text(encoding="utf-8"))
+    dirty_result["source_dirty"] = True
+    result_path.write_text(json.dumps(dirty_result), encoding="utf-8")
+    with pytest.raises(ValueError, match="clean managed runs"):
+        metrics.aggregate_runs(paths)

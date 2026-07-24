@@ -23,6 +23,9 @@ from robo_orchard_lab.models.bip3d.grounding_decoder.bbox3d_decoder import (
     GroundingRefineClsHead,
     SparseBox3DKeyPointsGenerator,
 )
+from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
+    BBox3DAttentionContext,
+)
 from robo_orchard_lab.models.bip3d.grounding_decoder.instance_bank import (
     InstanceBank,
 )

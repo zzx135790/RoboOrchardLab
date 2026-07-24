@@ -22,6 +22,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from robo_orchard_lab.distributed.utils import reduce_mean
+from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
+    BBox3DAttentionContext,
+)
 from robo_orchard_lab.models.bip3d.grounding_decoder.utils import (
     center_distance,
     convert_grounding_to_cls_scores,
@@ -230,6 +233,11 @@ class BBox3DDecoder(nn.Module):
             if self.layers[i] is None:
                 continue
             elif op == "gnn":
+                decoder_context = BBox3DAttentionContext(
+                    anchors=anchor,
+                    inputs={} if inputs is None else inputs,
+                    num_free_queries=num_free_instance,
+                )
                 instance_feature = layer(
                     query=instance_feature,
                     key=instance_feature,
@@ -237,6 +245,7 @@ class BBox3DDecoder(nn.Module):
                     query_pos=anchor_embed,
                     key_pos=anchor_embed,
                     attn_mask=attn_mask,
+                    decoder_context=decoder_context,
                 )
             elif op == "norm" or op == "ffn":
                 instance_feature = layer(instance_feature)

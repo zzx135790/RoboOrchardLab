@@ -384,6 +384,8 @@ class Format:
             "extrinsic",
             "intrinsic",
             "depth_prob_gt",
+            "pose_noise_sigma",
+            "extrinsic_clean",
         ]:
             if key in data:
                 data[key] = torch.from_numpy(data[key].astype(np.float32))

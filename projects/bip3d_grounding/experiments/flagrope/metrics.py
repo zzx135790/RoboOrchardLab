@@ -1,0 +1,337 @@
+# Project RoboOrchard
+#
+# Copyright (c) 2024-2026 Horizon Robotics. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+# implied. See the License for the specific language governing
+# permissions and limitations under the License.
+
+"""Stability and paired-seed aggregation for the ScanNet6 pilot."""
+
+from __future__ import annotations
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+from scipy.optimize import linear_sum_assignment
+
+from projects.bip3d_grounding.experiments.flagrope.provenance import (
+    load_managed_run,
+)
+from robo_orchard_lab.dataset.embodiedscan.metrics import compute_iou3d
+
+__all__ = [
+    "add_condition_summaries",
+    "aggregate_runs",
+    "prediction_stability",
+]
+
+
+def _top_predictions(result: dict[str, Any], limit: int = 100):
+    scores = torch.as_tensor(result["scores_3d"]).detach().cpu().float()
+    order = scores.argsort(descending=True)[:limit]
+    boxes = torch.as_tensor(result["bboxes_3d"]).detach().cpu().float()[order]
+    labels = torch.as_tensor(result["labels_3d"]).detach().cpu().long()[order]
+    return boxes, labels, scores[order]
+
+
+def prediction_stability(
+    clean_results: Sequence[dict[str, Any]],
+    noisy_results: Sequence[dict[str, Any]],
+    *,
+    iou_threshold: float = 0.25,
+    limit: int = 100,
+) -> dict[str, float | int | None]:
+    """Compare clean/noisy predictions with same-class one-to-one matches.
+
+    Hungarian assignment maximizes oriented 3D IoU after cross-class pairs
+    are excluded. Only assignments at or above ``iou_threshold`` contribute
+    to drift and score-change statistics.
+    """
+
+    clean_by_scan = {
+        str(result["scan_id"]): result for result in clean_results
+    }
+    noisy_by_scan = {
+        str(result["scan_id"]): result for result in noisy_results
+    }
+    if set(clean_by_scan) != set(noisy_by_scan):
+        raise ValueError(
+            "clean and noisy results must contain identical scans"
+        )
+
+    total_clean = 0
+    matched = 0
+    center_drifts = []
+    score_changes = []
+    for scan_id in sorted(clean_by_scan):
+        clean_boxes, clean_labels, clean_scores = _top_predictions(
+            clean_by_scan[scan_id], limit
+        )
+        noisy_boxes, noisy_labels, noisy_scores = _top_predictions(
+            noisy_by_scan[scan_id], limit
+        )
+        total_clean += len(clean_boxes)
+        if len(clean_boxes) == 0 or len(noisy_boxes) == 0:
+            continue
+        iou = compute_iou3d(clean_boxes, noisy_boxes).detach().cpu()
+        same_class = clean_labels[:, None] == noisy_labels[None, :]
+        admissible_iou = iou.masked_fill(~same_class, -1.0)
+        clean_indices, noisy_indices = linear_sum_assignment(
+            -admissible_iou.numpy()
+        )
+        for clean_index, noisy_index in zip(
+            clean_indices, noisy_indices, strict=True
+        ):
+            if admissible_iou[clean_index, noisy_index] < iou_threshold:
+                continue
+            matched += 1
+            center_drifts.append(
+                torch.linalg.vector_norm(
+                    clean_boxes[clean_index, :3] - noisy_boxes[noisy_index, :3]
+                ).item()
+            )
+            score_changes.append(
+                abs(
+                    clean_scores[clean_index].item()
+                    - noisy_scores[noisy_index].item()
+                )
+            )
+    return {
+        "top100_clean_predictions": total_clean,
+        "top100_matches": matched,
+        "top100_same_class_match_rate": (
+            matched / total_clean if total_clean else None
+        ),
+        "matched_center_drift_m": (
+            float(np.mean(center_drifts)) if center_drifts else None
+        ),
+        "matched_abs_score_change": (
+            float(np.mean(score_changes)) if score_changes else None
+        ),
+    }
+
+
+def _headline(condition_metrics: dict[str, Any]) -> dict[str, float]:
+    keys = {
+        "ap25": "Overall/mAP_0.25",
+        "ar25": "Overall/mAR_0.25",
+        "ap50": "Overall/mAP_0.50",
+        "ar50": "Overall/mAR_0.50",
+    }
+    missing = [
+        source for source in keys.values() if source not in condition_metrics
+    ]
+    if missing:
+        raise ValueError(
+            f"evaluation metrics are missing headline keys: {missing}"
+        )
+    return {
+        name: float(condition_metrics[source]) for name, source in keys.items()
+    }
+
+
+def add_condition_summaries(payload: dict[str, Any]) -> None:
+    """Add compact headline and retention values to a run result in place."""
+
+    clean = _headline(payload["conditions"]["clean"]["metrics"])
+    payload["conditions"]["clean"]["headline"] = clean
+    for name, condition in payload["conditions"].items():
+        if name == "clean":
+            continue
+        headline = _headline(condition["metrics"])
+        condition["headline"] = headline
+        condition["ap25_retention"] = (
+            headline["ap25"] / clean["ap25"]
+            if abs(clean["ap25"]) > 1e-8
+            else None
+        )
+
+
+def _load_result(path: Path) -> dict[str, Any]:
+    evidence = load_managed_run(path)
+    status = evidence["status"]
+    if status.get("status") != "completed" or status.get("exit_code") != 0:
+        raise ValueError("aggregation accepts completed managed runs only")
+    manifest = evidence["manifest"]
+    if manifest["git"].get("dirty"):
+        raise ValueError("aggregation accepts clean managed runs only")
+    return evidence["result"]
+
+
+def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
+    """Aggregate exactly two arms and three paired seeds."""
+
+    runs = [_load_result(path.resolve()) for path in run_paths]
+    if len(runs) != 6:
+        raise ValueError(f"expected six result files, observed {len(runs)}")
+    by_key = {(run["arm"], int(run["seed"])): run for run in runs}
+    expected = {
+        (arm, seed)
+        for arm in ("baseline", "proposal_flagrope")
+        for seed in (0, 1, 2)
+    }
+    if set(by_key) != expected:
+        raise ValueError(
+            f"expected six arm/seed results, observed {sorted(by_key)}"
+        )
+    shared_protocol_hashes = {run["shared_protocol_sha256"] for run in runs}
+    panel_manifest_hashes = {run["panel_manifest_sha256"] for run in runs}
+    panel_fingerprint_hashes = {
+        run["panel_fingerprint_sha256"] for run in runs
+    }
+    detector_hashes = {run["detector_checkpoint_sha256"] for run in runs}
+    bert_hashes = {run["bert_checkpoint_sha256"] for run in runs}
+    anchor_hashes = {run["anchor_file_sha256"] for run in runs}
+    source_commits = {run["source_commit"] for run in runs}
+    if {run["mode"] for run in runs} != {"pilot"}:
+        raise ValueError("aggregation accepts formal pilot results only")
+    if any(
+        len(hashes) != 1
+        for hashes in (
+            shared_protocol_hashes,
+            panel_manifest_hashes,
+            panel_fingerprint_hashes,
+            detector_hashes,
+            bert_hashes,
+            anchor_hashes,
+            source_commits,
+        )
+    ):
+        raise ValueError(
+            "all runs must share protocol, panel, checkpoint, and source "
+            "provenance"
+        )
+    for arm in ("baseline", "proposal_flagrope"):
+        arm_hashes = {
+            run["arm_config_sha256"] for run in runs if run["arm"] == arm
+        }
+        if len(arm_hashes) != 1:
+            raise ValueError(f"{arm} runs must share one arm config hash")
+
+    rows = []
+    gains = []
+    retention_gaps = []
+    ap25_by_arm = {"baseline": [], "proposal_flagrope": []}
+    wins = 0
+    for seed in (0, 1, 2):
+        baseline = by_key[("baseline", seed)]
+        proposal = by_key[("proposal_flagrope", seed)]
+        baseline_ap25 = baseline["conditions"]["clean"]["headline"]["ap25"]
+        proposal_ap25 = proposal["conditions"]["clean"]["headline"]["ap25"]
+        gain = proposal_ap25 - baseline_ap25
+        gains.append(gain)
+        wins += int(gain > 0)
+        ap25_by_arm["baseline"].append(baseline_ap25)
+        ap25_by_arm["proposal_flagrope"].append(proposal_ap25)
+        baseline_retention = baseline["conditions"]["combined"][
+            "ap25_retention"
+        ]
+        proposal_retention = proposal["conditions"]["combined"][
+            "ap25_retention"
+        ]
+        retention_gap = (
+            None
+            if baseline_retention is None or proposal_retention is None
+            else proposal_retention - baseline_retention
+        )
+        if retention_gap is not None:
+            retention_gaps.append(retention_gap)
+        rows.append(
+            {
+                "seed": seed,
+                "baseline_ap25": baseline_ap25,
+                "proposal_flagrope_ap25": proposal_ap25,
+                "paired_gain": gain,
+                "combined_retention_gap": retention_gap,
+            }
+        )
+
+    absolute_deviations = []
+    for values in ap25_by_arm.values():
+        median = float(np.median(values))
+        absolute_deviations.extend(abs(value - median) for value in values)
+    pooled_mad = float(np.median(absolute_deviations))
+    median_gain = float(np.median(gains))
+    median_retention_gap = (
+        float(np.median(retention_gaps)) if len(retention_gaps) == 3 else None
+    )
+    promotion = {
+        "wins_at_least_2_of_3": wins >= 2,
+        "median_gain_exceeds_pooled_mad": median_gain > pooled_mad,
+        "combined_retention_gap_at_least_minus_0_02": (
+            median_retention_gap is not None and median_retention_gap >= -0.02
+        ),
+    }
+    promotion["passed"] = all(promotion.values())
+    return {
+        "shared_protocol_sha256": shared_protocol_hashes.pop(),
+        "panel_manifest_sha256": panel_manifest_hashes.pop(),
+        "panel_fingerprint_sha256": panel_fingerprint_hashes.pop(),
+        "detector_checkpoint_sha256": detector_hashes.pop(),
+        "bert_checkpoint_sha256": bert_hashes.pop(),
+        "anchor_file_sha256": anchor_hashes.pop(),
+        "source_commit": source_commits.pop(),
+        "arm_config_sha256": {
+            arm: next(
+                run["arm_config_sha256"] for run in runs if run["arm"] == arm
+            )
+            for arm in ("baseline", "proposal_flagrope")
+        },
+        "paired_rows": rows,
+        "wins": wins,
+        "median_paired_gain": median_gain,
+        "pooled_within_arm_mad": pooled_mad,
+        "median_combined_retention_gap": median_retention_gap,
+        "promotion": promotion,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run", action="append", type=Path, required=True)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=(
+            Path(os.environ["WORKSPACE_METRICS_DIR"])
+            if "WORKSPACE_METRICS_DIR" in os.environ
+            else None
+        ),
+    )
+    args = parser.parse_args()
+    if args.output_dir is None:
+        raise RuntimeError("--output-dir or WORKSPACE_METRICS_DIR is required")
+    report = aggregate_runs(args.run)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / "aggregate.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    with (args.output_dir / "paired.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=list(report["paired_rows"][0])
+        )
+        writer.writeheader()
+        writer.writerows(report["paired_rows"])
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

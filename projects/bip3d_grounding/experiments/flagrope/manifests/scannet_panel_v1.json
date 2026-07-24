@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "panel_id": "scannet6-v1",
+  "converter_fast_stride": 10,
+  "tools": {
+    "downloader": {
+      "workspace_path": "data/caches/downloads/scannet/download-scannet.py",
+      "sha256": "8949ca10d750eecd411c494448d1f86663436efccb51ae7cfd29b66306690d17"
+    },
+    "converter": {
+      "workspace_path": "data/caches/sources/embodiedscan/embodiedscan/converter/generate_image_scannet.py",
+      "sha256": "9e9965844cc3a2938ffa52fedbec78fee07d124e383655f43d660ffda844a2b2"
+    }
+  },
+  "annotations": {
+    "train": {
+      "source": "embodiedscan/embodiedscan_infos_train.pkl",
+      "output": "embodiedscan/embodiedscan_infos_train_scannet6.pkl",
+      "smoke_output": "embodiedscan/embodiedscan_infos_train_smoke.pkl"
+    },
+    "val": {
+      "source": "embodiedscan/embodiedscan_infos_val.pkl",
+      "output": "embodiedscan/embodiedscan_infos_val_scannet6.pkl",
+      "smoke_output": "embodiedscan/embodiedscan_infos_val_smoke.pkl"
+    }
+  },
+  "scenes": [
+    {
+      "scene_id": "scene0636_00",
+      "split": "train",
+      "sens_bytes": 52333354,
+      "sens_sha256": "ae59fc424718f6213a45ac6a5d9a5d95c4e7de439a5f3e746f7411f555e67675"
+    },
+    {
+      "scene_id": "scene0333_00",
+      "split": "train",
+      "sens_bytes": 35829704,
+      "sens_sha256": "abc6787bc11cb6ce5b44b3129be2c03c59d978506f2afd9ddd411e8a79a55584"
+    },
+    {
+      "scene_id": "scene0183_00",
+      "split": "train",
+      "sens_bytes": 104247941,
+      "sens_sha256": "0fc26574402b3e7931a37a7ba7172236bdf8d07cb9543dbef83e5a364d8104b3"
+    },
+    {
+      "scene_id": "scene0258_00",
+      "split": "train",
+      "sens_bytes": 60189559,
+      "sens_sha256": "68182dd26454a3ebb57994f8f5b221d4e0a810e93fea101f3890908f6b323132"
+    },
+    {
+      "scene_id": "scene0150_02",
+      "split": "val",
+      "sens_bytes": 79239769,
+      "sens_sha256": "190ea76591ec65c93e15e6088df4e85023194cf52c311a4e184ad18fdf74a618"
+    },
+    {
+      "scene_id": "scene0143_00",
+      "split": "val",
+      "sens_bytes": 86880794,
+      "sens_sha256": "4126d307fe4d6e9b4a5c689fc5a94c68156fce5c9292ad57ba9f626a2183765c"
+    }
+  ]
+}
