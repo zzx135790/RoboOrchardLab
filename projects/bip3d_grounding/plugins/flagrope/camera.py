@@ -61,6 +61,8 @@ class CameraFlagRoPEFusion(FlagRoPECore):
         self.qkv = nn.Linear(embed_dims, embed_dims * 3)
         self.output_proj = nn.Linear(embed_dims, embed_dims)
         self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+        self.diagnostic_enabled = False
+        self.last_diagnostics = None
         self.geometry_adapter = build_geometry_adapter(
             geometry_adapter, default_scene_scale=scene_scale
         )
@@ -106,6 +108,12 @@ class CameraFlagRoPEFusion(FlagRoPECore):
         geometry = self.geometry_adapter(
             expanded_points, expanded_cameras, source_ids
         )
+        if self.diagnostic_enabled:
+            self.last_diagnostics = {
+                "rays": geometry.rays.detach(),
+                "points": geometry.points.detach(),
+                "scene_scale": geometry.scene_scale.detach(),
+            }
         diagonal = torch.arange(num_cameras, device=summaries.device)
         query_rays = geometry.rays[:, diagonal, diagonal].unsqueeze(2)
         query_points = geometry.points[:, diagonal, diagonal].unsqueeze(2)

@@ -24,10 +24,12 @@ from typing import Any, Mapping
 from accelerate import Accelerator
 
 WANDB_GROUP = "bip3d-scannet6-flagrope-pilot-v2"
+MECHANISM_WANDB_GROUP = "bip3d-scannet6-flagrope-mechanism-v1"
 WANDB_PROJECT = "tokenmap-flag-rope"
 
 __all__ = [
     "WANDB_GROUP",
+    "MECHANISM_WANDB_GROUP",
     "WANDB_PROJECT",
     "initialize_wandb",
     "wandb_identity",
@@ -35,7 +37,12 @@ __all__ = [
 
 
 def wandb_identity(
-    environment: Mapping[str, str], arm: str, seed: int
+    environment: Mapping[str, str],
+    arm: str,
+    seed: int,
+    *,
+    group: str = WANDB_GROUP,
+    tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Derive one stable W&B identity from a managed workspace run."""
 
@@ -52,12 +59,13 @@ def wandb_identity(
     managed_run_id = artifact_dir.name
     return {
         "project": WANDB_PROJECT,
-        "group": WANDB_GROUP,
+        "group": group,
         "name": f"{arm}-seed{seed}",
         "id": f"bip3d-{managed_run_id}",
         "resume": "never",
         "mode": "online",
-        "tags": [
+        "tags": tags
+        or [
             "bip3d",
             "scannet6",
             "stage1",
@@ -75,10 +83,12 @@ def initialize_wandb(
     arm: str,
     seed: int,
     config: Mapping[str, Any],
+    group: str = WANDB_GROUP,
+    tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Initialize required online W&B and publish a local identity receipt."""
 
-    identity = wandb_identity(environment, arm, seed)
+    identity = wandb_identity(environment, arm, seed, group=group, tags=tags)
     init_kwargs = {
         key: identity[key]
         for key in ("group", "name", "id", "resume", "mode", "tags")

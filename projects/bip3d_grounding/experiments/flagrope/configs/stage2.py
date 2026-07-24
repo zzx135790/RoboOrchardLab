@@ -18,17 +18,17 @@
 
 import copy
 
-from projects.bip3d_grounding.experiments.flagrope.configs.proposal_panel import (  # noqa: E501
+from projects.bip3d_grounding.experiments.flagrope.configs.baseline_panel import (  # noqa: E501
     build_dataset,
     build_model,
     build_optimizer,
-    config as _proposal_config,
+    config as _baseline_config,
 )
 
 __all__ = ["build_dataset", "build_model", "build_optimizer", "config"]
 
-config = copy.deepcopy(_proposal_config)
-config["experiment_arm"] = "proposal_camera_flagrope_stage2"
+config = copy.deepcopy(_baseline_config)
+config["experiment_arm"] = "camera_ray_stage2"
 config["decoder_overrides"]["deformable_model"] = {
     "type": (
         "projects.bip3d_grounding.plugins.flagrope.deformable:"
@@ -37,14 +37,15 @@ config["decoder_overrides"]["deformable_model"] = {
     "flagrope": {
         "enabled": True,
         "num_content_heads": 4,
-        "num_ray_heads": 2,
-        "num_point_heads": 2,
+        "num_ray_heads": 4,
+        "num_point_heads": 0,
+        "scene_scale": 1.0,
         "min_wavelength": 0.1,
-        "max_wavelength": 20.0,
+        "max_wavelength": 3.0,
         "gate_init": 0.0,
         "geometry_adapter": {
             "type": "query_frame",
-            "scene_scale": 10.0,
+            "scene_scale": 1.0,
         },
         "uncertainty_adapter": {"type": "none"},
     },

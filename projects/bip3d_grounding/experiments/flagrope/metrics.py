@@ -35,6 +35,7 @@ from robo_orchard_lab.dataset.embodiedscan.metrics import compute_iou3d
 
 __all__ = [
     "add_condition_summaries",
+    "aggregate_mechanism_runs",
     "aggregate_runs",
     "prediction_stability",
 ]
@@ -176,6 +177,14 @@ PILOT_ARMS = (
     "baseline",
     "proposal_flagrope",
     "proposal_flagrope_pose_cf",
+)
+
+MECHANISM_ARMS = (
+    "mechanism_baseline",
+    "proposal_all_layers",
+    "proposal_first_layer",
+    "camera_plain",
+    "camera_ray",
 )
 
 
@@ -346,8 +355,97 @@ def aggregate_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
     }
 
 
+def aggregate_mechanism_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
+    """Aggregate one seed without overstating mechanism evidence."""
+
+    runs = [_load_result(path.resolve()) for path in run_paths]
+    if len(runs) != len(MECHANISM_ARMS):
+        raise ValueError(
+            f"expected {len(MECHANISM_ARMS)} mechanism results, "
+            f"observed {len(runs)}"
+        )
+    by_arm = {run["arm"]: run for run in runs}
+    if set(by_arm) != set(MECHANISM_ARMS):
+        raise ValueError(
+            "expected mechanism arms, observed " + str(sorted(by_arm))
+        )
+    if {int(run["seed"]) for run in runs} != {0}:
+        raise ValueError("mechanism screen is defined for seed 0 only")
+    if {run["mode"] for run in runs} != {"pilot"}:
+        raise ValueError(
+            "aggregation accepts formal mechanism pilot results only"
+        )
+    shared_fields = (
+        "shared_protocol_sha256",
+        "panel_manifest_sha256",
+        "panel_fingerprint_sha256",
+        "detector_checkpoint_sha256",
+        "bert_checkpoint_sha256",
+        "anchor_file_sha256",
+        "source_commit",
+    )
+    for field in shared_fields:
+        if len({run[field] for run in runs}) != 1:
+            raise ValueError(f"mechanism runs disagree on {field}")
+
+    def ap25(arm: str, condition: str = "clean") -> float:
+        return float(by_arm[arm]["conditions"][condition]["headline"]["ap25"])
+
+    def retention(arm: str) -> float | None:
+        return by_arm[arm]["conditions"]["combined"].get("ap25_retention")
+
+    camera_gain = ap25("camera_ray") - ap25("camera_plain")
+    camera_retention_plain = retention("camera_plain")
+    camera_retention_ray = retention("camera_ray")
+    camera_retention_gap = (
+        None
+        if camera_retention_plain is None or camera_retention_ray is None
+        else camera_retention_ray - camera_retention_plain
+    )
+    proposal_gap = ap25("proposal_first_layer") - ap25("proposal_all_layers")
+    rows = [
+        {
+            "arm": arm,
+            "clean_ap25": ap25(arm),
+            "combined_ap25": ap25(arm, "combined"),
+            "combined_ap25_retention": retention(arm),
+        }
+        for arm in MECHANISM_ARMS
+    ]
+    promotion = {
+        "camera_ray_beats_plain": camera_gain > 0.0,
+        "camera_combined_retention_gap_at_least_minus_0_01": (
+            camera_retention_gap is not None and camera_retention_gap >= -0.01
+        ),
+        "proposal_first_layer_not_worse_than_all_layers_0_005": (
+            proposal_gap >= -0.005
+        ),
+    }
+    return {
+        **{field: runs[0][field] for field in shared_fields},
+        "seed": 0,
+        "rows": rows,
+        "camera_ray_minus_plain_clean_ap25": camera_gain,
+        "camera_ray_minus_plain_combined_retention": camera_retention_gap,
+        "proposal_first_minus_all_clean_ap25": proposal_gap,
+        "promotion": promotion,
+        "screen_passed": all(
+            (
+                promotion["camera_ray_beats_plain"],
+                promotion["camera_combined_retention_gap_at_least_minus_0_01"],
+                promotion[
+                    "proposal_first_layer_not_worse_than_all_layers_0_005"
+                ],
+            )
+        ),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--mode", choices=("pilot", "mechanism"), default="pilot"
+    )
     parser.add_argument("--run", action="append", type=Path, required=True)
     parser.add_argument(
         "--output-dir",
@@ -361,20 +459,24 @@ def main() -> int:
     args = parser.parse_args()
     if args.output_dir is None:
         raise RuntimeError("--output-dir or WORKSPACE_METRICS_DIR is required")
-    report = aggregate_runs(args.run)
+    report = (
+        aggregate_mechanism_runs(args.run)
+        if args.mode == "mechanism"
+        else aggregate_runs(args.run)
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "aggregate.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    with (args.output_dir / "paired.csv").open(
+    rows_key = "rows" if args.mode == "mechanism" else "paired_rows"
+    csv_name = "mechanism.csv" if args.mode == "mechanism" else "paired.csv"
+    with (args.output_dir / csv_name).open(
         "w", encoding="utf-8", newline=""
     ) as handle:
-        writer = csv.DictWriter(
-            handle, fieldnames=list(report["paired_rows"][0])
-        )
+        writer = csv.DictWriter(handle, fieldnames=list(report[rows_key][0]))
         writer.writeheader()
-        writer.writerows(report["paired_rows"])
+        writer.writerows(report[rows_key])
     print(json.dumps(report, sort_keys=True))
     return 0
 

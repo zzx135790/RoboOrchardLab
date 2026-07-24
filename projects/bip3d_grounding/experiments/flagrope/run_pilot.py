@@ -19,6 +19,7 @@
 from __future__ import annotations
 import argparse
 import copy
+import fnmatch
 import json
 import logging
 import math
@@ -44,6 +45,7 @@ from projects.bip3d_grounding.experiments.flagrope import (
     metrics as pilot_metrics,
 )
 from projects.bip3d_grounding.experiments.flagrope._tracking import (
+    MECHANISM_WANDB_GROUP,
     initialize_wandb,
     wandb_identity,
 )
@@ -79,6 +81,24 @@ CONFIG_MODULES = {
     "proposal_flagrope_pose_cf": (
         "projects.bip3d_grounding.experiments.flagrope.configs."
         "proposal_pose_cf_panel"
+    ),
+    "mechanism_baseline": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "mechanism_baseline"
+    ),
+    "proposal_all_layers": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "proposal_all_layers"
+    ),
+    "proposal_first_layer": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "proposal_first_layer"
+    ),
+    "camera_plain": (
+        "projects.bip3d_grounding.experiments.flagrope.configs.camera_plain"
+    ),
+    "camera_ray": (
+        "projects.bip3d_grounding.experiments.flagrope.configs.camera_ray"
     ),
 }
 
@@ -157,6 +177,32 @@ def _arm_config(config: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+MECHANISM_ARMS = frozenset(
+    {
+        "mechanism_baseline",
+        "proposal_all_layers",
+        "proposal_first_layer",
+        "camera_plain",
+        "camera_ray",
+    }
+)
+
+
+def _allowed_checkpoint_missing_keys(arm: str) -> tuple[str, ...]:
+    if arm in {"camera_plain", "camera_ray"}:
+        return tuple(
+            f"decoder.layers.*.camera_flagrope.{parameter}"
+            for parameter in (
+                "gate",
+                "qkv.weight",
+                "qkv.bias",
+                "output_proj.weight",
+                "output_proj.bias",
+            )
+        )
+    return ()
+
+
 def _managed_source(artifact_dir: Path) -> dict[str, Any]:
     manifest = load_toml(artifact_dir / "run.toml")
     if manifest.get("owner") != "robo-orchard-lab":
@@ -185,6 +231,8 @@ def build_launch_spec(
 ) -> dict[str, Any]:
     """Resolve config, provenance, output paths, and W&B identity."""
 
+    if arm in MECHANISM_ARMS and seed != 0:
+        raise ValueError("mechanism screen requires seed 0")
     readiness = preflight(environment, require_runtime_paths=True)
     if readiness["status"] != "ready":
         raise RuntimeError(
@@ -240,7 +288,28 @@ def build_launch_spec(
         "bert_checkpoint_sha256": tree_sha256(bert_path),
         "anchor_file_sha256": file_sha256(anchor_path),
         "artifact_dir": str(artifact_dir),
-        "wandb": wandb_identity(environment, arm, seed),
+        "wandb": wandb_identity(
+            environment,
+            arm,
+            seed,
+            group=(MECHANISM_WANDB_GROUP if arm in MECHANISM_ARMS else None)
+            or "bip3d-scannet6-flagrope-pilot-v2",
+            tags=(
+                [
+                    "bip3d",
+                    "scannet6",
+                    "mechanism-screen",
+                    "fp32",
+                    arm,
+                    f"seed-{seed}",
+                ]
+                if arm in MECHANISM_ARMS
+                else None
+            ),
+        ),
+        "allowed_checkpoint_missing_keys": _allowed_checkpoint_missing_keys(
+            arm
+        ),
     }
 
 
@@ -416,12 +485,17 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 "the ScanNet6 pilot supports exactly one process"
             )
         try:
+            wandb_spec = spec.get("wandb", {})
             receipt = initialize_wandb(
                 accelerator,
                 environment=environment,
                 arm=spec["arm"],
                 seed=spec["seed"],
                 config=_json_safe(spec),
+                group=wandb_spec.get(
+                    "group", "bip3d-scannet6-flagrope-pilot-v2"
+                ),
+                tags=wandb_spec.get("tags"),
             )
         except BaseException:
             _finish_tracking(accelerator, succeeded=False)
@@ -447,10 +521,23 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
         missing_keys, unexpected_keys = load_model(
             model, config["checkpoint"], strict=False
         )
+        allowed_missing_patterns = tuple(
+            spec.get("allowed_checkpoint_missing_keys", ())
+        )
+        unexpected_missing = [
+            key
+            for key in missing_keys
+            if not any(
+                fnmatch.fnmatchcase(key, pattern)
+                for pattern in allowed_missing_patterns
+            )
+        ]
         load_report = {
             "checkpoint": config["checkpoint"],
             "checkpoint_sha256": spec["detector_checkpoint_sha256"],
             "missing_keys": sorted(missing_keys),
+            "allowed_missing_key_patterns": list(allowed_missing_patterns),
+            "unexpected_missing_keys": sorted(unexpected_missing),
             "unexpected_keys": sorted(unexpected_keys),
         }
         load_report_path = artifact_dir / "checkpoint_load_report.json"
@@ -458,9 +545,9 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             json.dumps(load_report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        if missing_keys or unexpected_keys:
+        if unexpected_missing or unexpected_keys:
             mismatch = (
-                f"missing={len(missing_keys)}, "
+                f"missing={len(unexpected_missing)}, "
                 f"unexpected={len(unexpected_keys)}"
             )
             raise RuntimeError(

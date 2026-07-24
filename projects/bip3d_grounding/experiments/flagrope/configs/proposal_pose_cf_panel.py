@@ -32,3 +32,4 @@ config["experiment_arm"] = "proposal_flagrope_pose_cf"
 config["decoder_overrides"]["graph_model"]["uncertainty_adapter"] = {
     "type": "analytic_pose_cf"
 }
+config["decoder_overrides"]["graph_model"]["active_decoder_layers"] = (0,)

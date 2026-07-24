@@ -159,6 +159,9 @@ class BBox3DDecoder(nn.Module):
             instance_feature,
             anchor,
         ) = self.instance_bank.get(batch_size, inputs)
+        initial_camera_ids = self.instance_bank.get_initial_camera_ids(
+            inputs, device=anchor.device
+        )
 
         # ========= prepare for denosing training ============
         # 1. get dn metas: noisy-anchors and corresponding GT
@@ -227,6 +230,8 @@ class BBox3DDecoder(nn.Module):
         prediction = []
         classification = []
         _anchor = None
+        decoder_layer_index = 0
+        point_ownership = "camera_attached"
         for i, (op, layer) in enumerate(
             zip(self.operation_order, self.layers, strict=False)
         ):
@@ -237,6 +242,9 @@ class BBox3DDecoder(nn.Module):
                     anchors=anchor,
                     inputs={} if inputs is None else inputs,
                     num_free_queries=num_free_instance,
+                    decoder_layer_index=decoder_layer_index,
+                    initial_camera_ids=initial_camera_ids,
+                    point_ownership=point_ownership,
                 )
                 instance_feature = layer(
                     query=instance_feature,
@@ -307,6 +315,8 @@ class BBox3DDecoder(nn.Module):
                     anchor_embed = self.anchor_encoder(anchor)
                     prediction.append(anchor)
                 classification.append(cls)
+                decoder_layer_index += 1
+                point_ownership = "world_fixed"
 
             else:
                 raise NotImplementedError(f"{op} is not supported.")

@@ -21,6 +21,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 ROOT = Path(__file__).parents[1]
@@ -55,6 +56,9 @@ pose_noise = _load(
     "flagrope_pose_noise_standalone",
 )
 
+from projects.bip3d_grounding.plugins.flagrope.geometry import (  # noqa: E402
+    QueryFrameGeometryAdapter,
+)
 from robo_orchard_lab.models.bip3d.grounding_decoder.context import (  # noqa: E402
     BBox3DAttentionContext,
 )
@@ -69,12 +73,42 @@ def _inputs(batch=2, cameras=3):
     }
 
 
-def _context(anchors, *, inputs=None, num_free_queries=None):
+def _context(
+    anchors,
+    *,
+    inputs=None,
+    num_free_queries=None,
+    decoder_layer_index=0,
+    initial_camera_ids=None,
+    point_ownership="camera_attached",
+):
+    inputs = _inputs(batch=anchors.shape[0]) if inputs is None else inputs
+    free_queries = (
+        anchors.shape[1] if num_free_queries is None else num_free_queries
+    )
+    num_cameras = inputs["extrinsic"].shape[1]
+    if initial_camera_ids is None and free_queries % num_cameras == 0:
+        initial_camera_ids = torch.arange(num_cameras).repeat(
+            free_queries // num_cameras
+        )
     return BBox3DAttentionContext(
         anchors=anchors,
-        inputs=_inputs(batch=anchors.shape[0]) if inputs is None else inputs,
+        inputs=inputs,
         num_free_queries=num_free_queries,
+        decoder_layer_index=decoder_layer_index,
+        initial_camera_ids=initial_camera_ids,
+        point_ownership=point_ownership,
     )
+
+
+def test_attention_context_legacy_constructor_uses_safe_defaults():
+    context = BBox3DAttentionContext(
+        torch.zeros(1, 2, 9), {"extrinsic": torch.eye(4)[None, None]}, None
+    )
+
+    assert context.decoder_layer_index == 0
+    assert context.initial_camera_ids is None
+    assert context.point_ownership == "camera_attached"
 
 
 def test_disabled_proposal_attention_is_exact_upstream_mha():
@@ -114,6 +148,73 @@ def test_proposal_camera_routing_matches_instance_bank_flattening():
     assert ids.tolist() == [0, 1, 2, 0, 1, 2]
     assert geometry.points.shape == (1, 3, 6, 3)
     assert not torch.equal(geometry.rays[:, 0, 0], geometry.rays[:, 0, 1])
+
+
+class _RecordingGeometryAdapter(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.adapter = QueryFrameGeometryAdapter(scene_scale=10.0)
+        self.camera_ids = None
+
+    def forward(self, points, world_to_camera_mat, camera_ids):
+        self.camera_ids = camera_ids.clone()
+        return self.adapter(points, world_to_camera_mat, camera_ids)
+
+
+def test_proposal_attention_consumes_explicit_initial_camera_ids():
+    adapter = _RecordingGeometryAdapter()
+    layer = proposal.ProposalFlagRoPEAttention(geometry_adapter=adapter)
+    query = torch.randn(1, 4, 256)
+    anchors = torch.randn(1, 4, 9)
+    camera_ids = torch.tensor([1, 0, 1, 0])
+
+    layer(
+        query,
+        decoder_context=_context(
+            anchors,
+            inputs=_inputs(batch=1, cameras=2),
+            initial_camera_ids=camera_ids,
+        ),
+    )
+
+    assert torch.equal(adapter.camera_ids, camera_ids)
+
+
+def test_inactive_proposal_layer_is_exact_upstream_mha():
+    torch.manual_seed(17)
+    scoped = proposal.ProposalFlagRoPEAttention(active_decoder_layers=(0,))
+    baseline = proposal.ProposalFlagRoPEAttention(enabled=False)
+    baseline.load_state_dict(scoped.state_dict())
+    query = torch.randn(1, 4, 256)
+    query_pos = torch.randn_like(query)
+    context = _context(
+        torch.randn(1, 4, 9),
+        inputs=_inputs(batch=1, cameras=2),
+        decoder_layer_index=1,
+        point_ownership="world_fixed",
+    )
+
+    actual = scoped(query=query, query_pos=query_pos, decoder_context=context)
+    expected = baseline(
+        query=query, query_pos=query_pos, decoder_context=context
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+
+def test_analytic_pose_cf_rejects_world_fixed_proposals():
+    layer = proposal.ProposalFlagRoPEAttention(
+        uncertainty_adapter={"type": "analytic_pose_cf"}
+    )
+    context = _context(
+        torch.randn(1, 4, 9),
+        inputs=_inputs(batch=1, cameras=2),
+        decoder_layer_index=1,
+        point_ownership="world_fixed",
+    )
+
+    with pytest.raises(ValueError, match="requires camera_attached"):
+        layer(torch.randn(1, 4, 256), decoder_context=context)
 
 
 def test_dn_queries_use_baseline_branch_and_receive_gradients():
@@ -177,6 +278,36 @@ def test_camera_fusion_fully_invalid_proposal_is_unchanged():
 
     torch.testing.assert_close(output[:, 0], summaries[:, 0])
     assert torch.isfinite(output).all()
+
+
+def test_camera_fusion_gate_activates_before_qkv_gradients():
+    torch.manual_seed(7)
+    fusion = camera.CameraFlagRoPEFusion(
+        embed_dims=16,
+        num_heads=4,
+        num_content_heads=4,
+        num_ray_heads=0,
+        num_point_heads=0,
+        gate_init=0.0,
+    )
+    summaries = torch.randn(1, 2, 3, 16)
+    anchors = torch.randn(1, 2, 9)
+    extrinsic = torch.eye(4).repeat(1, 3, 1, 1)
+
+    output = fusion(summaries, anchors, extrinsic)
+    assert torch.equal(output, summaries)
+    output.square().sum().backward()
+    assert fusion.gate.grad is not None
+    assert fusion.gate.grad.abs() > 0
+    assert fusion.qkv.weight.grad is not None
+    assert torch.count_nonzero(fusion.qkv.weight.grad) == 0
+
+    optimizer = torch.optim.SGD(fusion.parameters(), lr=0.1)
+    optimizer.step()
+    fusion.zero_grad(set_to_none=True)
+    fusion(summaries, anchors, extrinsic).square().sum().backward()
+    assert fusion.qkv.weight.grad is not None
+    assert fusion.qkv.weight.grad.abs().sum() > 0
 
 
 def test_camera_softmax_decomposition_is_exact_and_differentiable():

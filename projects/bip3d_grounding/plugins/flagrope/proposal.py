@@ -27,6 +27,7 @@ from projects.bip3d_grounding.plugins.flagrope.geometry import (
     build_geometry_adapter,
 )
 from projects.bip3d_grounding.plugins.flagrope.uncertainty import (
+    AnalyticPoseCharacteristicFunction,
     build_uncertainty_adapter,
 )
 from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
@@ -37,7 +38,12 @@ __all__ = ["ProposalFlagRoPEAttention"]
 
 
 class ProposalFlagRoPEAttention(FlagRoPECore):
-    """BIP3D proposal MHA with ray/point rotary phases on learned queries."""
+    """BIP3D proposal MHA with ray/point rotary phases on learned queries.
+
+    ``active_decoder_layers`` limits FlagRoPE to selected zero-based decoder
+    layers. ``None`` applies it to every layer; other layers delegate exactly
+    to the upstream multi-head attention path.
+    """
 
     def __init__(
         self,
@@ -56,6 +62,7 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
         uncertainty_adapter: dict | nn.Module | None = None,
         use_pose_cf: bool | None = None,
         enabled: bool = True,
+        active_decoder_layers: tuple[int, ...] | list[int] | None = None,
         **kwargs,
     ) -> None:
         if not batch_first:
@@ -91,6 +98,20 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
             uncertainty_adapter
         )
         self.enabled = enabled
+        self.diagnostic_enabled = False
+        self.last_diagnostics = None
+        if active_decoder_layers is not None and any(
+            isinstance(index, bool) or not isinstance(index, int) or index < 0
+            for index in active_decoder_layers
+        ):
+            raise ValueError(
+                "active_decoder_layers must contain non-negative integers"
+            )
+        self.active_decoder_layers = (
+            None
+            if active_decoder_layers is None
+            else frozenset(active_decoder_layers)
+        )
 
     def _baseline(
         self,
@@ -155,6 +176,31 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
             raise ValueError(
                 "FlagRoPE proposal attention requires decoder_context"
             )
+        if (
+            self.active_decoder_layers is not None
+            and decoder_context.decoder_layer_index
+            not in self.active_decoder_layers
+        ):
+            return self._baseline(
+                query,
+                key,
+                value,
+                identity,
+                query_pos,
+                key_pos,
+                attn_mask,
+                key_padding_mask,
+            )
+        if (
+            isinstance(
+                self.uncertainty_adapter,
+                AnalyticPoseCharacteristicFunction,
+            )
+            and decoder_context.point_ownership != "camera_attached"
+        ):
+            raise ValueError(
+                "analytic pose CF requires camera_attached proposal points"
+            )
         if "extrinsic" not in decoder_context.inputs:
             raise ValueError("decoder_context.inputs must contain extrinsic")
         free_queries = (
@@ -194,19 +240,45 @@ class ProposalFlagRoPEAttention(FlagRoPECore):
 
         world_to_camera_mat = decoder_context.inputs["extrinsic"]
         num_cameras = world_to_camera_mat.shape[1]
-        if free_queries % num_cameras:
+        camera_ids = decoder_context.initial_camera_ids
+        if camera_ids is None:
+            raise ValueError(
+                "FlagRoPE proposal attention requires initial_camera_ids"
+            )
+        if camera_ids.ndim != 1 or camera_ids.numel() != free_queries:
+            raise ValueError(
+                "initial_camera_ids must have shape [num_free_queries]"
+            )
+        camera_ids = camera_ids.to(device=query.device, dtype=torch.long)
+        if camera_ids.numel() and (
+            camera_ids.min() < 0 or camera_ids.max() >= num_cameras
+        ):
+            raise ValueError(
+                "initial camera index is outside the camera batch"
+            )
+        camera_counts = torch.bincount(camera_ids, minlength=num_cameras)
+        if camera_counts.numel() != num_cameras or not torch.all(
+            camera_counts == camera_counts[0]
+        ):
             raise ValueError(
                 "free proposals must contain the same number per camera"
             )
-        proposals_per_camera = free_queries // num_cameras
-        camera_ids = (
-            torch.arange(free_queries, device=query.device) % num_cameras
-        )
+        proposals_per_camera = int(camera_counts[0].item())
         geometry = self.geometry_adapter(
             decoder_context.anchors[:, :free_queries, :3],
             world_to_camera_mat,
             camera_ids,
         )
+        if self.diagnostic_enabled:
+            self.last_diagnostics = {
+                "rays": geometry.rays.detach(),
+                "points": geometry.points.detach(),
+                "scene_scale": geometry.scene_scale.detach(),
+                "camera_ids": camera_ids.detach(),
+                "anchors": decoder_context.anchors[
+                    :, :free_queries, :3
+                ].detach(),
+            }
         indices = torch.stack(
             [
                 torch.nonzero(camera_ids == camera, as_tuple=False).flatten()

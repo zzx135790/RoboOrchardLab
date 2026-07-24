@@ -45,6 +45,8 @@ class FlagRoPEDeformableFeatureAggregation(DeformableFeatureAggregation):
         super().__init__(*args, **kwargs)
         flagrope = {} if flagrope is None else dict(flagrope)
         self.flagrope_enabled = bool(flagrope.pop("enabled", True))
+        self.diagnostic_enabled = False
+        self.last_diagnostics = None
         self.camera_flagrope = CameraFlagRoPEFusion(
             embed_dims=self.embed_dims, **flagrope
         )
@@ -190,6 +192,12 @@ class FlagRoPEDeformableFeatureAggregation(DeformableFeatureAggregation):
             ).sum(dim=2)
             camera_summaries.append(sampled)
         summaries = torch.stack(camera_summaries, dim=2)
+        self.camera_flagrope.diagnostic_enabled = self.diagnostic_enabled
+        if self.diagnostic_enabled:
+            self.last_diagnostics = {
+                "camera_prior": camera_prior.detach(),
+                "anchors": anchor[..., :3].detach(),
+            }
         camera_valid = torch.isfinite(logits).any(dim=(3, 4, 5))
         summaries = self.camera_flagrope(
             summaries,

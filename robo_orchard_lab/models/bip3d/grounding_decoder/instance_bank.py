@@ -89,6 +89,37 @@ class InstanceBank(nn.Module):
         bbox = bbox.flatten(1, 2)
         return bbox
 
+    def get_initial_camera_ids(
+        self,
+        inputs: dict | None = None,
+        *,
+        device: torch.device | None = None,
+    ) -> torch.Tensor | None:
+        """Return camera lineage in the anchor-major flattened query order.
+
+        The camera-local anchor transform has shape ``[B, A, C, D]`` before
+        flattening, so each anchor contributes camera IDs ``0..C-1`` in
+        sequence. A world-frame bank has no camera lineage and returns
+        ``None``.
+        """
+
+        if not self.anchor_in_camera:
+            return None
+        if inputs is None or "extrinsic" not in inputs:
+            raise ValueError(
+                "camera-local instance bank requires inputs['extrinsic']"
+            )
+        world_to_camera_mat = inputs["extrinsic"]
+        if world_to_camera_mat.ndim != 4 or world_to_camera_mat.shape[-2:] != (
+            4,
+            4,
+        ):
+            raise ValueError("extrinsic must have shape [B,C,4,4]")
+        num_cameras = world_to_camera_mat.shape[1]
+        return torch.arange(
+            num_cameras, device=device, dtype=torch.long
+        ).repeat(self.num_anchor)
+
     def get(self, batch_size, inputs=None):
         instance_feature = torch.tile(
             self.instance_feature[None], (batch_size, self.anchor.shape[0], 1)

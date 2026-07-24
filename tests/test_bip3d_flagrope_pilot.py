@@ -17,9 +17,11 @@
 """Boundary tests for the managed BIP3D ScanNet6 FlagRoPE pilot."""
 
 from __future__ import annotations
+import fnmatch
 import hashlib
 import json
 import pickle
+import sys
 from pathlib import Path
 
 import pytest
@@ -38,7 +40,12 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
 )
 from projects.bip3d_grounding.experiments.flagrope.configs import (
     baseline_panel,
+    camera_plain,
+    camera_ray,
     common,
+    mechanism_baseline,
+    proposal_all_layers,
+    proposal_first_layer,
     proposal_panel,
     proposal_pose_cf_panel,
     stage2,
@@ -59,6 +66,9 @@ from robo_orchard_lab.models.bip3d.grounding_decoder.context import (
 from robo_orchard_lab.models.bip3d.grounding_decoder.deformable_aggregation import (  # noqa: E501
     DeformableFeatureAggregation,
 )
+from robo_orchard_lab.models.bip3d.grounding_decoder.instance_bank import (
+    InstanceBank,
+)
 from robo_orchard_lab.models.layers.transformer_layers import (
     MultiheadAttention,
 )
@@ -72,6 +82,9 @@ class _InstanceBank(nn.Module):
             torch.zeros(batch_size, 3, self.embed_dims),
             torch.zeros(batch_size, 3, 9),
         )
+
+    def get_initial_camera_ids(self, inputs, *, device=None):
+        return torch.arange(3, device=device)
 
 
 class _CapturingAttention(nn.Module):
@@ -100,17 +113,34 @@ class _TextAttention(nn.Module):
 def test_decoder_forwards_method_neutral_attention_context():
     decoder = BBox3DDecoder.__new__(BBox3DDecoder)
     nn.Module.__init__(decoder)
-    attention = _CapturingAttention()
+    first_attention = _CapturingAttention()
+    second_attention = _CapturingAttention()
     decoder.instance_bank = _InstanceBank()
     decoder.anchor_encoder = nn.Linear(9, 4, bias=False)
     decoder.sampler = None
     decoder.post_processor = nn.Identity()
-    decoder.operation_order = ["gnn", "text_cross_attn", "refine"]
-    decoder.layers = nn.ModuleList([attention, _TextAttention(), _Refine()])
+    decoder.operation_order = [
+        "gnn",
+        "text_cross_attn",
+        "refine",
+        "gnn",
+        "text_cross_attn",
+        "refine",
+    ]
+    decoder.layers = nn.ModuleList(
+        [
+            first_attention,
+            _TextAttention(),
+            _Refine(),
+            second_attention,
+            _TextAttention(),
+            _Refine(),
+        ]
+    )
     decoder.norm = nn.Identity()
     decoder.look_forward_twice = True
     decoder.eval()
-    inputs = {"extrinsic": torch.eye(4).reshape(1, 1, 4, 4)}
+    inputs = {"extrinsic": torch.eye(4).repeat(1, 3, 1, 1)}
 
     decoder(
         [torch.zeros(1, 4, 2, 2)],
@@ -121,10 +151,32 @@ def test_decoder_forwards_method_neutral_attention_context():
         inputs=inputs,
     )
 
-    assert isinstance(attention.context, BBox3DAttentionContext)
-    assert attention.context.inputs is inputs
-    assert attention.context.anchors.shape == (1, 3, 9)
-    assert attention.context.num_free_queries is None
+    assert isinstance(first_attention.context, BBox3DAttentionContext)
+    assert first_attention.context.inputs is inputs
+    assert first_attention.context.anchors.shape == (1, 3, 9)
+    assert first_attention.context.num_free_queries is None
+    assert first_attention.context.decoder_layer_index == 0
+    assert first_attention.context.point_ownership == "camera_attached"
+    assert first_attention.context.initial_camera_ids.tolist() == [0, 1, 2]
+    assert second_attention.context.decoder_layer_index == 1
+    assert second_attention.context.point_ownership == "world_fixed"
+    assert second_attention.context.initial_camera_ids.tolist() == [0, 1, 2]
+
+
+def test_instance_bank_exposes_anchor_major_camera_lineage():
+    bank = InstanceBank(
+        num_anchor=2,
+        embed_dims=4,
+        anchor=[[0.0] * 9, [1.0] * 9],
+        anchor_in_camera=True,
+    )
+    inputs = {"extrinsic": torch.eye(4).repeat(1, 3, 1, 1)}
+
+    _, anchors = bank.get(batch_size=1, inputs=inputs)
+    camera_ids = bank.get_initial_camera_ids(inputs, device=anchors.device)
+
+    assert anchors.shape == (1, 6, 9)
+    assert camera_ids.tolist() == [0, 1, 2, 0, 1, 2]
 
 
 def test_proposal_plugin_preserves_upstream_attention_state_keys():
@@ -158,6 +210,43 @@ def test_arm_configs_replace_only_requested_decoder_components():
     assert stage2.config["decoder_overrides"]["deformable_model"][
         "type"
     ].endswith(":FlagRoPEDeformableFeatureAggregation")
+    assert mechanism_baseline.config["decoder_overrides"] == {}
+    assert (
+        proposal_all_layers.config["experiment_arm"] == "proposal_all_layers"
+    )
+    for module in (proposal_all_layers, proposal_first_layer):
+        graph_model = module.config["decoder_overrides"]["graph_model"]
+        assert graph_model["min_wavelength"] == 0.1
+        assert graph_model["max_wavelength"] == 3.0
+        assert graph_model["geometry_adapter"]["scene_scale"] == 1.0
+    assert proposal_first_layer.config["decoder_overrides"]["graph_model"][
+        "active_decoder_layers"
+    ] == (0,)
+    for module in (camera_plain, camera_ray):
+        assert module.config["decoder_overrides"]["deformable_model"][
+            "type"
+        ].endswith(":FlagRoPEDeformableFeatureAggregation")
+    assert camera_plain.config["experiment_arm"] == "camera_plain"
+    assert camera_ray.config["experiment_arm"] == "camera_ray"
+    plain_flagrope = camera_plain.config["decoder_overrides"][
+        "deformable_model"
+    ]["flagrope"]
+    ray_flagrope = camera_ray.config["decoder_overrides"]["deformable_model"][
+        "flagrope"
+    ]
+    assert (
+        plain_flagrope["num_content_heads"],
+        plain_flagrope["num_ray_heads"],
+    ) == (8, 0)
+    assert (
+        ray_flagrope["num_content_heads"],
+        ray_flagrope["num_ray_heads"],
+    ) == (4, 4)
+    assert (
+        plain_flagrope["num_point_heads"]
+        == ray_flagrope["num_point_heads"]
+        == 0
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -459,6 +548,37 @@ def test_wandb_identity_is_derived_from_managed_run(tmp_path):
     assert identity["resume"] == "never"
 
 
+def test_mechanism_launch_rejects_nonzero_seed_before_preflight(monkeypatch):
+    def unexpected_preflight(*args, **kwargs):
+        raise AssertionError("preflight must not run for an invalid seed")
+
+    monkeypatch.setattr(run_pilot, "preflight", unexpected_preflight)
+
+    with pytest.raises(ValueError, match="mechanism screen requires seed 0"):
+        run_pilot.build_launch_spec(
+            "camera_ray", seed=1, smoke=False, environment={}
+        )
+
+
+def test_camera_checkpoint_allowlist_is_parameter_specific():
+    patterns = run_pilot._allowed_checkpoint_missing_keys("camera_ray")
+
+    for key in (
+        "decoder.layers.4.camera_flagrope.gate",
+        "decoder.layers.4.camera_flagrope.qkv.weight",
+        "decoder.layers.4.camera_flagrope.qkv.bias",
+        "decoder.layers.4.camera_flagrope.output_proj.weight",
+        "decoder.layers.4.camera_flagrope.output_proj.bias",
+    ):
+        assert any(fnmatch.fnmatchcase(key, pattern) for pattern in patterns)
+    assert not any(
+        fnmatch.fnmatchcase(
+            "decoder.layers.4.camera_flagrope.geometry_adapter.scale", pattern
+        )
+        for pattern in patterns
+    )
+
+
 def test_required_wandb_initialization_failure_is_explicit(tmp_path):
     artifact_dir = (tmp_path / "run-123").resolve()
     wandb_dir = artifact_dir / "wandb"
@@ -707,7 +827,10 @@ def _write_managed_result(
                 "anchor_file_sha256": "anchor",
                 "conditions": {
                     "clean": {"headline": {"ap25": ap25}},
-                    "combined": {"ap25_retention": retention},
+                    "combined": {
+                        "headline": {"ap25": ap25 * retention},
+                        "ap25_retention": retention,
+                    },
                 },
             }
         ),
@@ -757,6 +880,110 @@ def test_nine_run_aggregation_applies_paired_promotion_gate(tmp_path):
     result_path.write_text(json.dumps(smoke), encoding="utf-8")
     with pytest.raises(ValueError, match="formal pilot results only"):
         metrics.aggregate_runs(paths)
+
+
+def test_mechanism_aggregation_requires_ray_to_beat_plain(tmp_path):
+    values = {
+        "mechanism_baseline": (0.70, 0.80),
+        "proposal_all_layers": (0.72, 0.81),
+        "proposal_first_layer": (0.73, 0.82),
+        "camera_plain": (0.71, 0.80),
+        "camera_ray": (0.74, 0.805),
+    }
+    paths = [
+        _write_managed_result(
+            tmp_path,
+            arm=arm,
+            seed=0,
+            ap25=ap25,
+            retention=retention,
+        )
+        for arm, (ap25, retention) in values.items()
+    ]
+
+    report = metrics.aggregate_mechanism_runs(paths)
+
+    assert report["camera_ray_minus_plain_clean_ap25"] == pytest.approx(0.03)
+    assert report["screen_passed"] is True
+
+    result_path = paths[0] / "metrics" / "result.json"
+    smoke = json.loads(result_path.read_text(encoding="utf-8"))
+    smoke["mode"] = "smoke"
+    result_path.write_text(json.dumps(smoke), encoding="utf-8")
+    with pytest.raises(ValueError, match="formal mechanism pilot results"):
+        metrics.aggregate_mechanism_runs(paths)
+
+
+def test_mechanism_aggregation_requires_first_layer_proposal_gate(tmp_path):
+    values = {
+        "mechanism_baseline": (0.70, 0.80),
+        "proposal_all_layers": (0.72, 0.81),
+        "proposal_first_layer": (0.70, 0.82),
+        "camera_plain": (0.71, 0.80),
+        "camera_ray": (0.74, 0.805),
+    }
+    paths = [
+        _write_managed_result(
+            tmp_path,
+            arm=arm,
+            seed=0,
+            ap25=ap25,
+            retention=retention,
+        )
+        for arm, (ap25, retention) in values.items()
+    ]
+
+    report = metrics.aggregate_mechanism_runs(paths)
+
+    assert (
+        report["promotion"][
+            "proposal_first_layer_not_worse_than_all_layers_0_005"
+        ]
+        is False
+    )
+    assert report["screen_passed"] is False
+
+
+def test_mechanism_aggregation_cli_writes_mechanism_outputs(
+    tmp_path, monkeypatch
+):
+    values = {
+        "mechanism_baseline": (0.70, 0.80),
+        "proposal_all_layers": (0.72, 0.81),
+        "proposal_first_layer": (0.73, 0.82),
+        "camera_plain": (0.71, 0.80),
+        "camera_ray": (0.74, 0.805),
+    }
+    paths = [
+        _write_managed_result(
+            tmp_path,
+            arm=arm,
+            seed=0,
+            ap25=ap25,
+            retention=retention,
+        )
+        for arm, (ap25, retention) in values.items()
+    ]
+    output_dir = tmp_path / "aggregate"
+    argv = [
+        "metrics.py",
+        "--mode",
+        "mechanism",
+        "--output-dir",
+        str(output_dir),
+    ]
+    for path in paths:
+        argv.extend(("--run", str(path)))
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert metrics.main() == 0
+
+    report = json.loads(
+        (output_dir / "aggregate.json").read_text(encoding="utf-8")
+    )
+    assert report["screen_passed"] is True
+    assert (output_dir / "mechanism.csv").is_file()
+    assert not (output_dir / "paired.csv").exists()
 
 
 def test_aggregation_rejects_failed_or_dirty_managed_runs(tmp_path):

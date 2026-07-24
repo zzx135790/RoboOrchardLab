@@ -312,6 +312,7 @@ def test_proposal_attention_is_global_se3_gauge_invariant():
         anchors=anchors,
         inputs={"extrinsic": torch.linalg.inv(camera_to_world)},
         num_free_queries=None,
+        initial_camera_ids=torch.tensor([0, 1, 0, 1]),
     )
     expected = layer(query, decoder_context=context)
 
@@ -326,6 +327,7 @@ def test_proposal_attention_is_global_se3_gauge_invariant():
             "extrinsic": torch.linalg.inv(gauge[None, None] @ camera_to_world)
         },
         num_free_queries=None,
+        initial_camera_ids=torch.tensor([0, 1, 0, 1]),
     )
     actual = layer(query, decoder_context=transformed_context)
     torch.testing.assert_close(actual, expected, atol=1e-9, rtol=1e-9)
@@ -369,7 +371,12 @@ def test_zero_sigma_cf_matches_deterministic_attention():
         "extrinsic": torch.linalg.inv(_camera_to_world()),
         "pose_noise_sigma": torch.zeros(1, 2, 6, dtype=torch.float64),
     }
-    context = BBox3DAttentionContext(anchors, inputs, None)
+    context = BBox3DAttentionContext(
+        anchors,
+        inputs,
+        None,
+        initial_camera_ids=torch.tensor([0, 1, 0, 1]),
+    )
 
     torch.testing.assert_close(
         probabilistic(query, decoder_context=context),

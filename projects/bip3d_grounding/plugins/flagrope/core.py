@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-__all__ = ["FlagRoPECore"]
+__all__ = ["FlagRoPECore", "build_flagrope_axes"]
 
 
 def _frequency_axes(
@@ -44,6 +44,47 @@ def _frequency_axes(
         torch.arange(num_blocks), torch.arange(num_blocks) % geometry_dims
     ] = 2 * math.pi / wavelengths
     return axes
+
+
+def build_flagrope_axes(
+    head_dim: int,
+    min_wavelength: float,
+    max_wavelength: float,
+) -> tuple[Tensor, Tensor]:
+    """Build the ray and point frequency axes for one attention head."""
+
+    if head_dim <= 0 or head_dim % 2:
+        raise ValueError("FlagRoPE head_dim must be a positive even integer")
+    if min_wavelength <= 0 or max_wavelength < min_wavelength:
+        raise ValueError("wavelengths must satisfy 0 < min <= max")
+    blocks = head_dim // 2
+    direction_blocks = blocks // 2
+    moment_blocks = blocks - direction_blocks
+    ray_axes = torch.cat(
+        (
+            F.pad(
+                _frequency_axes(
+                    direction_blocks,
+                    3,
+                    min_wavelength,
+                    max_wavelength,
+                ),
+                (0, 3),
+            ),
+            F.pad(
+                _frequency_axes(
+                    moment_blocks,
+                    3,
+                    min_wavelength,
+                    max_wavelength,
+                ),
+                (3, 0),
+            ),
+        ),
+        dim=0,
+    )
+    point_axes = _frequency_axes(blocks, 3, min_wavelength, max_wavelength)
+    return ray_axes, point_axes
 
 
 def _rotate_pairs(value: Tensor, phase: Tensor) -> Tensor:
@@ -83,33 +124,9 @@ class FlagRoPECore(nn.Module):
         self.num_ray_heads = num_ray_heads
         self.num_point_heads = num_point_heads
 
-        blocks = self.head_dim // 2
-        direction_blocks = blocks // 2
-        moment_blocks = blocks - direction_blocks
-        ray_axes = torch.cat(
-            (
-                F.pad(
-                    _frequency_axes(
-                        direction_blocks,
-                        3,
-                        min_wavelength,
-                        max_wavelength,
-                    ),
-                    (0, 3),
-                ),
-                F.pad(
-                    _frequency_axes(
-                        moment_blocks,
-                        3,
-                        min_wavelength,
-                        max_wavelength,
-                    ),
-                    (3, 0),
-                ),
-            ),
-            dim=0,
+        ray_axes, point_axes = build_flagrope_axes(
+            self.head_dim, min_wavelength, max_wavelength
         )
-        point_axes = _frequency_axes(blocks, 3, min_wavelength, max_wavelength)
         # These tensors are deterministic functions of config and should not
         # introduce missing keys when loading an upstream BIP3D checkpoint.
         self.register_buffer("ray_axes", ray_axes, persistent=False)
