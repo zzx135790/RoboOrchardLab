@@ -20,17 +20,20 @@ from __future__ import annotations
 import argparse
 import copy
 import fnmatch
+import hashlib
 import json
 import logging
 import math
 import os
+import random
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
+import numpy as np
 import torch
 from accelerate import Accelerator
 from accelerate.utils import (
@@ -45,6 +48,7 @@ from projects.bip3d_grounding.experiments.flagrope import (
     metrics as pilot_metrics,
 )
 from projects.bip3d_grounding.experiments.flagrope._tracking import (
+    CAMERA_CAUSAL_WANDB_GROUP,
     MECHANISM_WANDB_GROUP,
     initialize_wandb,
     wandb_identity,
@@ -59,6 +63,10 @@ from projects.bip3d_grounding.experiments.flagrope.provenance import (
     load_toml,
     tree_sha256,
 )
+from projects.bip3d_grounding.plugins.flagrope.camera import (
+    CameraFlagRoPEFusion,
+    temporary_camera_geometry_strength,
+)
 from projects.bip3d_grounding.train import MyBatchProcessor
 from robo_orchard_lab.dataset.collates import collate_batch_dict
 from robo_orchard_lab.dataset.embodiedscan.metrics import DetMetric
@@ -72,6 +80,9 @@ from robo_orchard_lab.utils import log_basic_config
 __all__ = ["build_launch_spec", "main"]
 
 CONFIG_MODULES = {
+    "camera_off": (
+        "projects.bip3d_grounding.experiments.flagrope.configs.camera_off"
+    ),
     "baseline": (
         "projects.bip3d_grounding.experiments.flagrope.configs.baseline_panel"
     ),
@@ -102,6 +113,34 @@ CONFIG_MODULES = {
     ),
 }
 
+CAMERA_CAUSAL_ARMS = frozenset({"camera_off", "camera_plain", "camera_ray"})
+RNG_PROTOCOL_VERSION = "camera-causal-v1-post-load-reseed-explicit-loader"
+
+
+@contextmanager
+def _isolated_evaluation_rng(seed: int):
+    """Make evaluation repeatable without advancing the training RNG stream."""
+
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    cuda_states = (
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+    )
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    try:
+        yield
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+        torch.random.set_rng_state(torch_state)
+        if cuda_states:
+            torch.cuda.set_rng_state_all(cuda_states)
+
 
 def _configure_runtime(environment: Mapping[str, str]) -> dict[str, str]:
     """Configure managed paths for JIT build tools and extension output."""
@@ -131,6 +170,10 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(item) for item in value]
     if isinstance(value, Path):
         return str(value)
+    if torch.is_tensor(value):
+        return value.detach().cpu().tolist()
+    if hasattr(value, "tolist"):
+        return value.tolist()
     if hasattr(value, "item"):
         return value.item()
     return value
@@ -150,6 +193,8 @@ def _load_config(arm: str) -> tuple[dict[str, Any], Any, Any, Any]:
 
 def _protocol(config: Mapping[str, Any]) -> dict[str, Any]:
     return {
+        "experiment_suite": config.get("experiment_suite", "pilot"),
+        "rng_protocol_version": config.get("rng_protocol_version"),
         "panel": "scannet6-v1",
         "max_step": config["max_step"],
         "batch_size": config["batch_size"],
@@ -166,6 +211,7 @@ def _protocol(config: Mapping[str, Any]) -> dict[str, Any]:
         "lr_scheduler": config["lr_scheduler"],
         "grad_clip_norm": 10.0,
         "eval_steps": list(config["eval_steps"]),
+        "geometry_strengths": list(config.get("geometry_strengths", ())),
         "final_noise_conditions": config["final_noise_conditions"],
     }
 
@@ -189,7 +235,7 @@ MECHANISM_ARMS = frozenset(
 
 
 def _allowed_checkpoint_missing_keys(arm: str) -> tuple[str, ...]:
-    if arm in {"camera_plain", "camera_ray"}:
+    if arm in CAMERA_CAUSAL_ARMS:
         return tuple(
             f"decoder.layers.*.camera_flagrope.{parameter}"
             for parameter in (
@@ -228,11 +274,18 @@ def build_launch_spec(
     *,
     smoke: bool,
     environment: Mapping[str, str],
+    suite: str = "mechanism",
 ) -> dict[str, Any]:
     """Resolve config, provenance, output paths, and W&B identity."""
 
-    if arm in MECHANISM_ARMS and seed != 0:
+    if suite not in {"mechanism", "camera_causal", "pilot"}:
+        raise ValueError(f"unknown experiment suite: {suite}")
+    if suite == "mechanism" and arm in MECHANISM_ARMS and seed != 0:
         raise ValueError("mechanism screen requires seed 0")
+    if suite == "camera_causal" and arm not in CAMERA_CAUSAL_ARMS:
+        raise ValueError("camera causal suite requires a camera arm")
+    if arm == "camera_off" and suite != "camera_causal":
+        raise ValueError("camera_off is reserved for the camera causal suite")
     readiness = preflight(environment, require_runtime_paths=True)
     if readiness["status"] != "ready":
         raise RuntimeError(
@@ -242,12 +295,19 @@ def build_launch_spec(
     config, _, _, _ = _load_config(arm)
     config.update(
         seed=seed,
+        experiment_suite=suite,
         pose_noise_seed=1234,
         data_root=environment["EMBODIEDSCAN_ROOT"],
         checkpoint=environment["BIP3D_PRETRAINED_CHECKPOINT"],
         bert_checkpoint=environment["BIP3D_BERT_CHECKPOINT"],
         anchor_file=environment["BIP3D_ANCHOR_FILE"],
     )
+    if suite == "camera_causal":
+        config.update(
+            eval_steps=(0, 25, 50, 75, 100, 125, 150, 175, 200),
+            geometry_strengths=(0.0, 0.25, 0.5, 1.0),
+            rng_protocol_version=RNG_PROTOCOL_VERSION,
+        )
     if smoke:
         config.update(
             train_ann_file="embodiedscan/embodiedscan_infos_train_smoke.pkl",
@@ -292,18 +352,28 @@ def build_launch_spec(
             environment,
             arm,
             seed,
-            group=(MECHANISM_WANDB_GROUP if arm in MECHANISM_ARMS else None)
+            group=(
+                CAMERA_CAUSAL_WANDB_GROUP
+                if suite == "camera_causal"
+                else MECHANISM_WANDB_GROUP
+                if arm in MECHANISM_ARMS
+                else None
+            )
             or "bip3d-scannet6-flagrope-pilot-v2",
             tags=(
                 [
                     "bip3d",
                     "scannet6",
-                    "mechanism-screen",
+                    (
+                        "camera-geometry-causal"
+                        if suite == "camera_causal"
+                        else "mechanism-screen"
+                    ),
                     "fp32",
                     arm,
                     f"seed-{seed}",
                 ]
-                if arm in MECHANISM_ARMS
+                if arm in MECHANISM_ARMS or suite == "camera_causal"
                 else None
             ),
         ),
@@ -313,7 +383,9 @@ def build_launch_spec(
     }
 
 
-def _make_dataloader(dataset, *, shuffle: bool):
+def _make_dataloader(dataset, *, shuffle: bool, seed: int = 0):
+    generator = torch.Generator()
+    generator.manual_seed(seed)
     return torch.utils.data.DataLoader(
         dataset,
         batch_size=1,
@@ -322,7 +394,52 @@ def _make_dataloader(dataset, *, shuffle: bool):
         pin_memory=shuffle,
         collate_fn=collate_batch_dict,
         persistent_workers=False,
+        generator=generator,
     )
+
+
+def _camera_parameter_digest(model: torch.nn.Module) -> str:
+    digest = hashlib.sha256()
+    for module_name, module in model.named_modules():
+        if not isinstance(module, CameraFlagRoPEFusion):
+            continue
+        for parameter_name, parameter in module.named_parameters():
+            digest.update(f"{module_name}.{parameter_name}".encode("utf-8"))
+            digest.update(
+                parameter.detach().cpu().contiguous().numpy().tobytes()
+            )
+    return digest.hexdigest()
+
+
+def _camera_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
+    rows = []
+    for module_name, module in model.named_modules():
+        if not isinstance(module, CameraFlagRoPEFusion):
+            continue
+        diagnostics = module.last_diagnostics or {}
+        row = {
+            "module": module_name,
+            "gate": float(module.gate.detach().tanh()),
+            "geometry_strength": module.geometry_strength,
+            "gradient_norms": dict(module.last_gradient_norms),
+        }
+        for key in (
+            "attention_entropy",
+            "update_norm",
+            "summary_norm",
+        ):
+            if key in diagnostics:
+                row[key] = diagnostics[key]
+        if "rays" in diagnostics and module.num_ray_heads:
+            phase = torch.einsum(
+                "...d,kd->...k",
+                diagnostics["rays"],
+                module.ray_axes.to(diagnostics["rays"]),
+            ).abs()
+            row["ray_phase_mean_abs"] = float(phase.float().mean())
+            row["ray_phase_max_abs"] = float(phase.float().max())
+        rows.append(row)
+    return rows
 
 
 class _PanelTrainer(SimpleTrainer):
@@ -338,6 +455,15 @@ class _PanelTrainer(SimpleTrainer):
         self.eval_steps = set(experiment_config["eval_steps"])
         self.metrics_dir = metrics_dir
         self.run_payload = run_payload
+        self.experiment_arm = experiment_config["experiment_arm"]
+        self.seed = int(experiment_config["seed"])
+        self.geometry_strengths = tuple(
+            experiment_config.get("geometry_strengths", ())
+        )
+        if self.geometry_strengths:
+            for module in kwargs["model"].modules():
+                if isinstance(module, CameraFlagRoPEFusion):
+                    module.diagnostic_enabled = True
         clean_loader = condition_loaders["clean"]
         super().__init__(
             val_dataloader=clean_loader,
@@ -377,13 +503,50 @@ class _PanelTrainer(SimpleTrainer):
             condition_names.extend(
                 name for name in self.condition_loaders if name != "clean"
             )
-        evaluation = {"step": step, "conditions": {}}
+        evaluation = {
+            "step": step,
+            "conditions": {},
+            "geometry_interventions": {},
+        }
         clean_results = None
+        clean_cache = None
+        evaluation_seed = self.seed * 100_000 + int(step)
+        if self.experiment_arm == "camera_ray" and self.geometry_strengths:
+            for strength in self.geometry_strengths:
+                with _isolated_evaluation_rng(evaluation_seed):
+                    with temporary_camera_geometry_strength(
+                        self.model, strength
+                    ):
+                        values, raw_results = self._evaluate_condition("clean")
+                intervention = {
+                    "metrics": _json_safe(values),
+                    "predictions": _json_safe(raw_results),
+                }
+                evaluation["geometry_interventions"][str(strength)] = (
+                    intervention
+                )
+                if strength == 1.0:
+                    clean_cache = (values, raw_results)
+                self.accelerator.log(
+                    {
+                        f"intervention/strength_{strength}/{key}": value
+                        for key, value in values.items()
+                        if isinstance(value, (int, float))
+                        and math.isfinite(value)
+                    },
+                    step=step,
+                )
         for name in condition_names:
-            values, raw_results = self._evaluate_condition(name)
+            if name == "clean" and clean_cache is not None:
+                values, raw_results = clean_cache
+            else:
+                with _isolated_evaluation_rng(evaluation_seed):
+                    values, raw_results = self._evaluate_condition(name)
             if values is None:
                 continue
             condition = {"metrics": _json_safe(values)}
+            if self.geometry_strengths:
+                condition["predictions"] = _json_safe(raw_results)
             if name == "clean":
                 clean_results = raw_results
             else:
@@ -407,6 +570,32 @@ class _PanelTrainer(SimpleTrainer):
                 }
             )
             self.accelerator.log(logged, step=step)
+        if self.geometry_strengths:
+            evaluation["camera_diagnostics"] = _camera_diagnostics(self.model)
+            diagnostic_log = {}
+            for layer_index, row in enumerate(
+                evaluation["camera_diagnostics"]
+            ):
+                for key in (
+                    "gate",
+                    "attention_entropy",
+                    "update_norm",
+                    "summary_norm",
+                    "ray_phase_mean_abs",
+                    "ray_phase_max_abs",
+                ):
+                    value = row.get(key)
+                    if isinstance(value, (int, float)) and math.isfinite(
+                        value
+                    ):
+                        diagnostic_log[f"camera/layer_{layer_index}/{key}"] = (
+                            value
+                        )
+                for key, value in row["gradient_norms"].items():
+                    diagnostic_log[
+                        f"camera/layer_{layer_index}/grad_{key}"
+                    ] = value
+            self.accelerator.log(diagnostic_log, step=step)
         self.run_payload["evaluation_history"].append(evaluation)
         if step == max(self.eval_steps):
             self.run_payload["conditions"] = evaluation["conditions"]
@@ -424,13 +613,19 @@ class _PanelTrainer(SimpleTrainer):
 
 def _condition_loaders(config, build_dataset):
     _, clean_dataset = build_dataset(config, lazy_init=True)
-    loaders = {"clean": _make_dataloader(clean_dataset, shuffle=False)}
+    loaders = {
+        "clean": _make_dataloader(
+            clean_dataset, shuffle=False, seed=int(config["seed"])
+        )
+    }
     for name, noise in config["final_noise_conditions"].items():
         noise_config = copy.deepcopy(config)
         noise_config.update(noise)
         noise_config["pose_noise_seed"] = 1234
         _, noise_dataset = build_dataset(noise_config, lazy_init=True)
-        loaders[name] = _make_dataloader(noise_dataset, shuffle=False)
+        loaders[name] = _make_dataloader(
+            noise_dataset, shuffle=False, seed=int(config["seed"])
+        )
     return loaders
 
 
@@ -555,8 +750,13 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 + mismatch
             )
 
+        camera_parameter_digest = _camera_parameter_digest(model)
+        set_seed(spec["seed"], device_specific=False)
+
         train_dataset, _ = build_dataset(config, lazy_init=True)
-        train_loader = _make_dataloader(train_dataset, shuffle=True)
+        train_loader = _make_dataloader(
+            train_dataset, shuffle=True, seed=spec["seed"]
+        )
         condition_loaders = _condition_loaders(config, build_dataset)
         optimizer, scheduler = build_optimizer(config, model)
         run_payload = {
@@ -566,6 +766,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             "arm": spec["arm"],
             "seed": spec["seed"],
             "mode": spec["mode"],
+            "experiment_suite": config.get("experiment_suite", "pilot"),
             "shared_protocol_sha256": spec["shared_protocol_sha256"],
             "arm_config_sha256": spec["arm_config_sha256"],
             "resolved_config_sha256": spec["resolved_config_sha256"],
@@ -576,6 +777,9 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             "anchor_file_sha256": spec["anchor_file_sha256"],
             "wandb": receipt,
             "evaluation_history": [],
+            "rng_protocol_version": config.get("rng_protocol_version"),
+            "train_dataloader_seed": spec["seed"],
+            "camera_parameter_digest": camera_parameter_digest,
         }
         trainer = _PanelTrainer(
             experiment_config=config,
@@ -597,7 +801,18 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 ),
             ],
             max_step=config["max_step"],
-            step_eval_freq=50 if config["max_step"] > 1 else 1,
+            step_eval_freq=(
+                min(
+                    right - left
+                    for left, right in zip(
+                        config["eval_steps"],
+                        config["eval_steps"][1:],
+                        strict=True,
+                    )
+                )
+                if config["max_step"] > 1
+                else 1
+            ),
             lr_scheduler_step_at="step",
         )
         trainer.eval()
@@ -656,6 +871,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, choices=(0, 1, 2), required=True)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--suite",
+        choices=("mechanism", "camera_causal", "pilot"),
+        default="mechanism",
+    )
     args = parser.parse_args(argv)
     environment = _configure_runtime(os.environ)
     spec = build_launch_spec(
@@ -663,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
         args.seed,
         smoke=args.smoke,
         environment=environment,
+        suite=args.suite,
     )
     if args.check_only:
         print(json.dumps(_json_safe(spec), sort_keys=True))

@@ -310,6 +310,59 @@ def test_camera_fusion_gate_activates_before_qkv_gradients():
     assert fusion.qkv.weight.grad.abs().sum() > 0
 
 
+def test_camera_geometry_strength_zero_is_content_attention_and_restores():
+    torch.manual_seed(23)
+    ray = camera.CameraFlagRoPEFusion(
+        embed_dims=16,
+        num_heads=4,
+        num_content_heads=2,
+        num_ray_heads=2,
+        num_point_heads=0,
+        gate_init=0.5,
+    )
+    plain = camera.CameraFlagRoPEFusion(
+        embed_dims=16,
+        num_heads=4,
+        num_content_heads=4,
+        num_ray_heads=0,
+        num_point_heads=0,
+        gate_init=0.5,
+    )
+    plain.load_state_dict(ray.state_dict())
+    summaries = torch.randn(1, 2, 3, 16)
+    anchors = torch.randn(1, 2, 9)
+    extrinsic = torch.eye(4).repeat(1, 3, 1, 1)
+    with camera.temporary_camera_geometry_strength(ray, 0.0):
+        torch.testing.assert_close(
+            ray(summaries, anchors, extrinsic),
+            plain(summaries, anchors, extrinsic),
+        )
+        assert ray.geometry_strength == 0.0
+    assert ray.geometry_strength == 1.0
+    assert "_geometry_strength" not in ray.state_dict()
+
+
+def test_camera_fixed_zero_gate_keeps_structure_but_disables_update():
+    fusion = camera.CameraFlagRoPEFusion(
+        embed_dims=16,
+        num_heads=4,
+        num_content_heads=4,
+        num_ray_heads=0,
+        num_point_heads=0,
+        gate_trainable=False,
+    )
+    summaries = torch.randn(1, 2, 3, 16)
+    output = fusion(
+        summaries,
+        torch.randn(1, 2, 9),
+        torch.eye(4).repeat(1, 3, 1, 1),
+    )
+    assert not fusion.gate.requires_grad
+    assert torch.equal(output, summaries)
+    with pytest.raises(ValueError, match="geometry_strength"):
+        fusion.set_geometry_strength(1.1)
+
+
 def test_camera_softmax_decomposition_is_exact_and_differentiable():
     torch.manual_seed(2)
     logits = torch.randn(2, 4, 3, 2, 5, 8, requires_grad=True)

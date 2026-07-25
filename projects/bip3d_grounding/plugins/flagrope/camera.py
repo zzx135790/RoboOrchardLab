@@ -17,6 +17,9 @@
 """Camera-level FlagRoPE fusion reserved for the Stage 2 experiment."""
 
 from __future__ import annotations
+import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 from torch import Tensor, nn
@@ -29,7 +32,7 @@ from projects.bip3d_grounding.plugins.flagrope.uncertainty import (
     build_uncertainty_adapter,
 )
 
-__all__ = ["CameraFlagRoPEFusion"]
+__all__ = ["CameraFlagRoPEFusion", "temporary_camera_geometry_strength"]
 
 
 class CameraFlagRoPEFusion(FlagRoPECore):
@@ -46,6 +49,8 @@ class CameraFlagRoPEFusion(FlagRoPECore):
         min_wavelength: float = 0.1,
         max_wavelength: float = 20.0,
         gate_init: float = 0.0,
+        gate_trainable: bool = True,
+        geometry_strength: float = 1.0,
         geometry_adapter: dict | nn.Module | None = None,
         uncertainty_adapter: dict | nn.Module | None = None,
     ) -> None:
@@ -61,14 +66,51 @@ class CameraFlagRoPEFusion(FlagRoPECore):
         self.qkv = nn.Linear(embed_dims, embed_dims * 3)
         self.output_proj = nn.Linear(embed_dims, embed_dims)
         self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+        self.gate.requires_grad_(gate_trainable)
+        self.register_buffer(
+            "_geometry_strength",
+            torch.tensor(self._validate_geometry_strength(geometry_strength)),
+            persistent=False,
+        )
         self.diagnostic_enabled = False
         self.last_diagnostics = None
+        self.last_gradient_norms: dict[str, float] = {}
         self.geometry_adapter = build_geometry_adapter(
             geometry_adapter, default_scene_scale=scene_scale
         )
         self.uncertainty_adapter = build_uncertainty_adapter(
             uncertainty_adapter
         )
+        for name, parameter in (
+            ("gate", self.gate),
+            ("qkv_weight", self.qkv.weight),
+            ("output_proj_weight", self.output_proj.weight),
+        ):
+            if parameter.requires_grad:
+                parameter.register_hook(self._gradient_norm_hook(name))
+
+    def _gradient_norm_hook(self, name: str):
+        def record(gradient: Tensor) -> Tensor:
+            self.last_gradient_norms[name] = float(
+                gradient.detach().float().norm()
+            )
+            return gradient
+
+        return record
+
+    @staticmethod
+    def _validate_geometry_strength(value: float) -> float:
+        value = float(value)
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("geometry_strength must be in [0, 1]")
+        return value
+
+    @property
+    def geometry_strength(self) -> float:
+        return float(self._geometry_strength.item())
+
+    def set_geometry_strength(self, value: float) -> None:
+        self._geometry_strength.fill_(self._validate_geometry_strength(value))
 
     def forward(
         self,
@@ -113,12 +155,18 @@ class CameraFlagRoPEFusion(FlagRoPECore):
                 "rays": geometry.rays.detach(),
                 "points": geometry.points.detach(),
                 "scene_scale": geometry.scene_scale.detach(),
+                "geometry_strength": self.geometry_strength,
             }
         diagonal = torch.arange(num_cameras, device=summaries.device)
         query_rays = geometry.rays[:, diagonal, diagonal].unsqueeze(2)
         query_points = geometry.points[:, diagonal, diagonal].unsqueeze(2)
         query = query.permute(0, 2, 1, 3).unsqueeze(3)
-        query = self._apply_geometry(query, query_rays, query_points)
+        query = self._apply_geometry(
+            query,
+            query_rays,
+            query_points,
+            phase_scale=self._geometry_strength,
+        )
 
         expanded_sigma = None
         if pose_sigma is not None:
@@ -141,7 +189,27 @@ class CameraFlagRoPEFusion(FlagRoPECore):
             geometry.points,
             ray_scale=ray_scale,
             point_scale=point_scale,
+            phase_scale=self._geometry_strength,
         )
+        if self.diagnostic_enabled:
+            logits = torch.matmul(query, key.transpose(-1, -2)) / math.sqrt(
+                self.head_dim
+            )
+            if camera_valid is not None:
+                diagnostic_invalid = ~camera_valid.flatten(0, 1)
+                diagnostic_invalid = diagnostic_invalid.clone()
+                diagnostic_invalid[diagnostic_invalid.all(-1), 0] = False
+                logits = logits.masked_fill(
+                    diagnostic_invalid[:, None, None, None, :], float("-inf")
+                )
+            probabilities = logits.float().softmax(dim=-1)
+            entropy = -(
+                probabilities
+                * probabilities.clamp_min(
+                    torch.finfo(probabilities.dtype).tiny
+                ).log()
+            ).sum(dim=-1)
+            self.last_diagnostics["attention_entropy"] = float(entropy.mean())
         mask = None
         fully_invalid = None
         if camera_valid is not None:
@@ -169,4 +237,33 @@ class CameraFlagRoPEFusion(FlagRoPECore):
         if fully_invalid is not None:
             update[fully_invalid] = 0
         update = update.unflatten(0, (batch_size, num_queries))
+        if self.diagnostic_enabled:
+            self.last_diagnostics.update(
+                {
+                    "gate": float(self.gate.detach().tanh()),
+                    "update_norm": float(update.detach().float().norm()),
+                    "summary_norm": float(summaries.detach().float().norm()),
+                }
+            )
         return summaries + self.gate.tanh() * update
+
+
+@contextmanager
+def temporary_camera_geometry_strength(
+    module: nn.Module, strength: float
+) -> Iterator[None]:
+    """Temporarily set every camera fusion phase strength and restore it."""
+
+    fusions = [
+        item
+        for item in module.modules()
+        if isinstance(item, CameraFlagRoPEFusion)
+    ]
+    previous = [item.geometry_strength for item in fusions]
+    try:
+        for item in fusions:
+            item.set_geometry_strength(strength)
+        yield
+    finally:
+        for item, value in zip(fusions, previous, strict=True):
+            item.set_geometry_strength(value)

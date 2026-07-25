@@ -21,6 +21,7 @@ import fnmatch
 import hashlib
 import json
 import pickle
+import random
 import sys
 from pathlib import Path
 
@@ -40,6 +41,7 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
 )
 from projects.bip3d_grounding.experiments.flagrope.configs import (
     baseline_panel,
+    camera_off,
     camera_plain,
     camera_ray,
     common,
@@ -222,12 +224,19 @@ def test_arm_configs_replace_only_requested_decoder_components():
     assert proposal_first_layer.config["decoder_overrides"]["graph_model"][
         "active_decoder_layers"
     ] == (0,)
-    for module in (camera_plain, camera_ray):
+    for module in (camera_off, camera_plain, camera_ray):
         assert module.config["decoder_overrides"]["deformable_model"][
             "type"
         ].endswith(":FlagRoPEDeformableFeatureAggregation")
     assert camera_plain.config["experiment_arm"] == "camera_plain"
     assert camera_ray.config["experiment_arm"] == "camera_ray"
+    assert camera_off.config["experiment_arm"] == "camera_off"
+    assert (
+        camera_off.config["decoder_overrides"]["deformable_model"]["flagrope"][
+            "gate_trainable"
+        ]
+        is False
+    )
     plain_flagrope = camera_plain.config["decoder_overrides"][
         "deformable_model"
     ]["flagrope"]
@@ -560,6 +569,21 @@ def test_mechanism_launch_rejects_nonzero_seed_before_preflight(monkeypatch):
         )
 
 
+def test_camera_causal_suite_accepts_three_seeds_before_preflight(monkeypatch):
+    def stop_after_suite_validation(*args, **kwargs):
+        raise RuntimeError("preflight reached")
+
+    monkeypatch.setattr(run_pilot, "preflight", stop_after_suite_validation)
+    with pytest.raises(RuntimeError, match="preflight reached"):
+        run_pilot.build_launch_spec(
+            "camera_ray",
+            seed=2,
+            smoke=False,
+            environment={},
+            suite="camera_causal",
+        )
+
+
 def test_camera_checkpoint_allowlist_is_parameter_specific():
     patterns = run_pilot._allowed_checkpoint_missing_keys("camera_ray")
 
@@ -577,6 +601,38 @@ def test_camera_checkpoint_allowlist_is_parameter_specific():
         )
         for pattern in patterns
     )
+    assert run_pilot._allowed_checkpoint_missing_keys("camera_off") == patterns
+
+
+def test_camera_parameter_digest_ignores_head_roles_but_tracks_seed():
+    from projects.bip3d_grounding.plugins.flagrope.camera import (
+        CameraFlagRoPEFusion,
+    )
+
+    class Model(nn.Module):
+        def __init__(self, ray_heads):
+            super().__init__()
+            self.fusion = CameraFlagRoPEFusion(
+                embed_dims=16,
+                num_heads=4,
+                num_content_heads=4 - ray_heads,
+                num_ray_heads=ray_heads,
+                num_point_heads=0,
+            )
+
+    torch.manual_seed(9)
+    plain = Model(0)
+    torch.manual_seed(9)
+    ray = Model(2)
+    torch.manual_seed(10)
+    different = Model(2)
+
+    assert run_pilot._camera_parameter_digest(
+        plain
+    ) == run_pilot._camera_parameter_digest(ray)
+    assert run_pilot._camera_parameter_digest(
+        ray
+    ) != run_pilot._camera_parameter_digest(different)
 
 
 def test_required_wandb_initialization_failure_is_explicit(tmp_path):
@@ -720,6 +776,21 @@ def test_runtime_configuration_uses_current_environment_and_torch_cache(
         }
     )
     assert configured["TORCH_EXTENSIONS_DIR"] == str(custom_extensions)
+
+
+def test_evaluation_rng_is_repeatable_and_restores_training_stream():
+    random.seed(3)
+    torch.manual_seed(3)
+    python_before = random.getstate()
+    torch_before = torch.random.get_rng_state().clone()
+    samples = []
+    for _ in range(2):
+        with run_pilot._isolated_evaluation_rng(17):
+            samples.append((random.random(), torch.rand(3)))
+        assert random.getstate() == python_before
+        assert torch.equal(torch.random.get_rng_state(), torch_before)
+    assert samples[0][0] == samples[1][0]
+    torch.testing.assert_close(samples[0][1], samples[1][1])
 
 
 def test_prediction_stability_uses_same_class_hungarian_matches(monkeypatch):
@@ -880,6 +951,80 @@ def test_nine_run_aggregation_applies_paired_promotion_gate(tmp_path):
     result_path.write_text(json.dumps(smoke), encoding="utf-8")
     with pytest.raises(ValueError, match="formal pilot results only"):
         metrics.aggregate_runs(paths)
+
+
+def test_camera_causal_aggregation_applies_dual_metric_gate(monkeypatch):
+    prediction = {
+        "scan_id": "scannet/scene",
+        "bboxes_3d": [[0, 0, 0, 1, 1, 1, 0, 0, 0]],
+        "scores_3d": [0.9],
+        "labels_3d": [0],
+        "gt_bboxes_3d": [[0, 0, 0, 1, 1, 1, 0, 0, 0]],
+        "gt_labels_3d": [0],
+    }
+    runs = {}
+    for arm in metrics.CAMERA_CAUSAL_ARMS:
+        for seed in (0, 1, 2):
+            ap25 = {
+                "camera_off": 0.70,
+                "camera_plain": 0.72,
+                "camera_ray": 0.74,
+            }[arm]
+            ap50 = {
+                "camera_off": 0.60,
+                "camera_plain": 0.62,
+                "camera_ray": 0.615,
+            }[arm]
+            interventions = {
+                "0.0": {
+                    "metrics": {
+                        "Overall/mAP_0.25": ap25 - 0.01,
+                        "Overall/mAR_0.25": 0.8,
+                        "Overall/mAP_0.50": ap50 + 0.002,
+                        "Overall/mAR_0.50": 0.7,
+                    }
+                },
+                "1.0": {
+                    "metrics": {
+                        "Overall/mAP_0.25": ap25,
+                        "Overall/mAR_0.25": 0.8,
+                        "Overall/mAP_0.50": ap50,
+                        "Overall/mAR_0.50": 0.7,
+                    }
+                },
+            }
+            runs[f"{arm}-{seed}"] = {
+                "arm": arm,
+                "seed": seed,
+                "experiment_suite": "camera_causal",
+                "shared_protocol_sha256": "protocol",
+                "panel_manifest_sha256": "manifest",
+                "panel_fingerprint_sha256": "panel",
+                "detector_checkpoint_sha256": "detector",
+                "bert_checkpoint_sha256": "bert",
+                "anchor_file_sha256": "anchor",
+                "source_commit": "commit",
+                "rng_protocol_version": "rng-v1",
+                "camera_parameter_digest": f"seed-{seed}",
+                "conditions": {
+                    "clean": {
+                        "headline": {"ap25": ap25, "ap50": ap50},
+                        "predictions": [prediction],
+                    }
+                },
+                "evaluation_history": [
+                    {"geometry_interventions": interventions}
+                ],
+            }
+
+    monkeypatch.setattr(metrics, "_load_result", lambda path: runs[path.name])
+    report = metrics.aggregate_camera_causal_runs(
+        [Path(name) for name in runs]
+    )
+
+    assert report["median_ray_minus_plain_ap25"] == pytest.approx(0.02)
+    assert report["median_ray_minus_plain_ap50"] == pytest.approx(-0.005)
+    assert report["promotion"]["passed"] is True
 
 
 def test_mechanism_aggregation_requires_ray_to_beat_plain(tmp_path):

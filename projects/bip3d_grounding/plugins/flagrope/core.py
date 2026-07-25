@@ -145,6 +145,7 @@ class FlagRoPECore(nn.Module):
         *,
         ray_scale: Tensor | None = None,
         point_scale: Tensor | None = None,
+        phase_scale: float | Tensor = 1.0,
     ) -> Tensor:
         """Rotate ``[..., H, N, D]`` heads with ``[..., N, G]`` geometry."""
 
@@ -157,9 +158,11 @@ class FlagRoPECore(nn.Module):
         ray_start = self.num_content_heads
         point_start = ray_start + self.num_ray_heads
         if self.num_ray_heads:
-            phase = torch.einsum(
-                "...nd,kd->...nk", rays, self.ray_axes.to(rays)
-            ).unsqueeze(-3)
+            phase = (
+                torch.einsum("...nd,kd->...nk", rays, self.ray_axes.to(rays))
+                .mul(phase_scale)
+                .unsqueeze(-3)
+            )
             rotated = _rotate_pairs(
                 output[..., ray_start:point_start, :, :], phase
             )
@@ -169,9 +172,13 @@ class FlagRoPECore(nn.Module):
                 )
             output[..., ray_start:point_start, :, :] = rotated
         if self.num_point_heads:
-            phase = torch.einsum(
-                "...nd,kd->...nk", points, self.point_axes.to(points)
-            ).unsqueeze(-3)
+            phase = (
+                torch.einsum(
+                    "...nd,kd->...nk", points, self.point_axes.to(points)
+                )
+                .mul(phase_scale)
+                .unsqueeze(-3)
+            )
             rotated = _rotate_pairs(output[..., point_start:, :, :], phase)
             if point_scale is not None:
                 rotated = rotated * point_scale.unsqueeze(
