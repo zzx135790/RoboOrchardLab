@@ -405,4 +405,8 @@ class Format:
                 ann_info["gt_labels_3d"].astype(np.int64)
             )
             data["gt_names"] = ann_info["gt_names"]
+            if "visible_instance_masks" in ann_info:
+                data["visible_instance_masks"] = torch.from_numpy(
+                    ann_info["visible_instance_masks"].astype(bool)
+                )
         return data
