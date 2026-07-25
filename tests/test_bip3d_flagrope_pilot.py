@@ -793,6 +793,18 @@ def test_evaluation_rng_is_repeatable_and_restores_training_stream():
     torch.testing.assert_close(samples[0][1], samples[1][1])
 
 
+def test_step_eval_frequency_uses_adjacent_declared_steps():
+    assert (
+        run_pilot._step_eval_frequency(
+            (0, 25, 50, 75, 100, 125, 150, 175, 200), 200
+        )
+        == 25
+    )
+    assert run_pilot._step_eval_frequency((0, 1), 1) == 1
+    with pytest.raises(ValueError, match="strictly increasing"):
+        run_pilot._step_eval_frequency((0, 50, 50), 200)
+
+
 def test_prediction_stability_uses_same_class_hungarian_matches(monkeypatch):
     monkeypatch.setattr(
         metrics,

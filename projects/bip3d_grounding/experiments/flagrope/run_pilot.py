@@ -442,6 +442,18 @@ def _camera_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
     return rows
 
 
+def _step_eval_frequency(eval_steps, max_step: int) -> int:
+    if max_step <= 1:
+        return 1
+    differences = tuple(
+        right - left
+        for left, right in zip(eval_steps, eval_steps[1:], strict=False)
+    )
+    if not differences or any(difference <= 0 for difference in differences):
+        raise ValueError("eval_steps must be strictly increasing")
+    return min(differences)
+
+
 class _PanelTrainer(SimpleTrainer):
     def __init__(
         self,
@@ -801,17 +813,8 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 ),
             ],
             max_step=config["max_step"],
-            step_eval_freq=(
-                min(
-                    right - left
-                    for left, right in zip(
-                        config["eval_steps"],
-                        config["eval_steps"][1:],
-                        strict=True,
-                    )
-                )
-                if config["max_step"] > 1
-                else 1
+            step_eval_freq=_step_eval_frequency(
+                config["eval_steps"], config["max_step"]
             ),
             lr_scheduler_step_at="step",
         )
