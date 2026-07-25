@@ -15,6 +15,7 @@
 # permissions and limitations under the License.
 
 from __future__ import annotations
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -195,6 +196,11 @@ def test_interaction_aggregation_uses_scene_seed_and_layer_pairs():
     assert interactions["text.category_span_mrr"][
         "layer_mean"
     ] == pytest.approx([0.25, 0.25])
+    assert json.dumps(
+        {
+            "noise_floor": aggregate_token_geometry._metric_noise_floor(0.0)
+        }
+    )
 
 
 def test_format_preserves_view_aligned_visibility_masks():

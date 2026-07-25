@@ -283,6 +283,12 @@ def _metric_aa_noise(
     return max(values, default=0.0)
 
 
+def _metric_noise_floor(metric_aa_noise: float) -> float:
+    return float(
+        max(10.0 * metric_aa_noise, np.finfo(np.float32).eps)
+    )
+
+
 def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
     """Validate two managed lineages and emit a bounded causal verdict."""
 
@@ -331,9 +337,7 @@ def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
     primary = interactions[primary_metric]["rows"]
     next_layer_values = [row["layers"][-1] for row in primary]
     primary_aa_noise = _metric_aa_noise(ray["rows"], primary_metric)
-    noise_floor = max(
-        10.0 * primary_aa_noise, np.finfo(np.float32).eps
-    )
+    noise_floor = _metric_noise_floor(primary_aa_noise)
     same_nonzero_direction = bool(next_layer_values) and (
         all(value > noise_floor for value in next_layer_values)
         or all(value < -noise_floor for value in next_layer_values)
@@ -352,9 +356,7 @@ def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
     beneficial_checks = {}
     for metric in beneficial_metrics:
         metric_noise = _metric_aa_noise(ray["rows"], metric)
-        metric_floor = max(
-            10.0 * metric_noise, np.finfo(np.float32).eps
-        )
+        metric_floor = _metric_noise_floor(metric_noise)
         final_values = [
             row["layers"][-1] for row in interactions[metric]["rows"]
         ]
@@ -421,9 +423,13 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(
             "aggregation must run inside a managed workspace run"
         )
-    output = Path(artifact_text) / "metrics" / "token_geometry_aggregate.json"
+    artifact_dir = Path(artifact_text)
+    output = artifact_dir / "metrics" / "token_geometry_aggregate.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     report = aggregate(args.ray_run, args.plain_run)
+    manifest = load_toml(artifact_dir / "run.toml")
+    report["aggregation_managed_run_id"] = manifest["run_id"]
+    report["aggregation_source_commit"] = manifest["git"]["commit"]
     output.write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
