@@ -399,6 +399,7 @@ def aggregate_camera_causal_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
     rows = []
     localization_by_seed = {}
     ap_sweep_by_seed = {}
+    geometry_intervention_stability_by_seed = {}
     ap25_deltas = []
     ap50_deltas = []
     bootstrap_by_seed = []
@@ -425,6 +426,16 @@ def aggregate_camera_causal_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
         ]
         strength_zero = _headline(final_interventions["0.0"]["metrics"])
         strength_one = _headline(final_interventions["1.0"]["metrics"])
+        geometry_intervention_stability_by_seed[str(seed)] = {
+            strength: prediction_stability(
+                final_interventions["0.0"]["predictions"],
+                intervention["predictions"],
+            )
+            for strength, intervention in sorted(
+                final_interventions.items(), key=lambda item: float(item[0])
+            )
+            if float(strength) != 0.0
+        }
         rows.append(
             {
                 "seed": seed,
@@ -479,6 +490,9 @@ def aggregate_camera_causal_runs(run_paths: Sequence[Path]) -> dict[str, Any]:
         ],
         "localization_by_seed": localization_by_seed,
         "ap_sweep_by_seed": ap_sweep_by_seed,
+        "geometry_intervention_stability_by_seed": (
+            geometry_intervention_stability_by_seed
+        ),
         "promotion": {**promotion, "passed": all(promotion.values())},
     }
 

@@ -444,6 +444,14 @@ def _camera_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
     return rows
 
 
+def _enable_camera_diagnostics(model: torch.nn.Module) -> None:
+    for module in model.modules():
+        fusion = getattr(module, "camera_flagrope", None)
+        if isinstance(fusion, CameraFlagRoPEFusion):
+            module.diagnostic_enabled = True
+            fusion.diagnostic_enabled = True
+
+
 def _step_eval_frequency(eval_steps, max_step: int) -> int:
     if max_step <= 1:
         return 1
@@ -475,9 +483,7 @@ class _PanelTrainer(SimpleTrainer):
             experiment_config.get("geometry_strengths", ())
         )
         if self.geometry_strengths:
-            for module in kwargs["model"].modules():
-                if isinstance(module, CameraFlagRoPEFusion):
-                    module.diagnostic_enabled = True
+            _enable_camera_diagnostics(kwargs["model"])
         clean_loader = condition_loaders["clean"]
         super().__init__(
             val_dataloader=clean_loader,

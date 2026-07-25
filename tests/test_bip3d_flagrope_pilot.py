@@ -648,6 +648,30 @@ def test_camera_parameter_digest_ignores_head_roles_but_tracks_seed():
     ) != run_pilot._camera_parameter_digest(different)
 
 
+def test_camera_diagnostics_enable_parent_and_nested_fusion():
+    from projects.bip3d_grounding.plugins.flagrope.camera import (
+        CameraFlagRoPEFusion,
+    )
+
+    class Parent(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.diagnostic_enabled = False
+            self.camera_flagrope = CameraFlagRoPEFusion(
+                embed_dims=16,
+                num_heads=4,
+                num_content_heads=2,
+                num_ray_heads=2,
+                num_point_heads=0,
+            )
+
+    parent = Parent()
+    run_pilot._enable_camera_diagnostics(parent)
+
+    assert parent.diagnostic_enabled is True
+    assert parent.camera_flagrope.diagnostic_enabled is True
+
+
 def test_required_wandb_initialization_failure_is_explicit(tmp_path):
     artifact_dir = (tmp_path / "run-123").resolve()
     wandb_dir = artifact_dir / "wandb"
@@ -1007,7 +1031,8 @@ def test_camera_causal_aggregation_applies_dual_metric_gate(monkeypatch):
                         "Overall/mAR_0.25": 0.8,
                         "Overall/mAP_0.50": ap50 + 0.002,
                         "Overall/mAR_0.50": 0.7,
-                    }
+                    },
+                    "predictions": [prediction],
                 },
                 "1.0": {
                     "metrics": {
@@ -1015,7 +1040,8 @@ def test_camera_causal_aggregation_applies_dual_metric_gate(monkeypatch):
                         "Overall/mAR_0.25": 0.8,
                         "Overall/mAP_0.50": ap50,
                         "Overall/mAR_0.50": 0.7,
-                    }
+                    },
+                    "predictions": [prediction],
                 },
             }
             runs[f"{arm}-{seed}"] = {
@@ -1049,6 +1075,13 @@ def test_camera_causal_aggregation_applies_dual_metric_gate(monkeypatch):
 
     assert report["median_ray_minus_plain_ap25"] == pytest.approx(0.02)
     assert report["median_ray_minus_plain_ap50"] == pytest.approx(-0.005)
+    assert report["geometry_intervention_stability_by_seed"]["0"]["1.0"] == {
+        "top100_clean_predictions": 1,
+        "top100_matches": 1,
+        "top100_same_class_match_rate": 1.0,
+        "matched_center_drift_m": 0.0,
+        "matched_abs_score_change": 0.0,
+    }
     assert report["promotion"]["passed"] is True
 
 
