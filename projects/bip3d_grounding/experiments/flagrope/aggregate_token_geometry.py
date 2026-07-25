@@ -289,6 +289,56 @@ def _metric_noise_floor(metric_aa_noise: float) -> float:
     )
 
 
+def _secondary_ap_interactions(
+    summary: Mapping[str, Any], seeds: Sequence[int]
+) -> dict[str, Any]:
+    def headline(text_mode: str, geometry_mode: str, seed: int, key: str):
+        condition_key = (
+            f"{text_mode}__{geometry_mode}__seed{seed}__primary"
+        )
+        return float(summary["conditions"][condition_key]["headline"][key])
+
+    output = {}
+    for metric in ("ap25", "ap50"):
+        values = [
+            factorial_interaction(
+                headline(
+                    TextMode.IDENTITY.value,
+                    GeometryMode.ON.value,
+                    seed,
+                    metric,
+                ),
+                headline(
+                    TextMode.IDENTITY.value,
+                    GeometryMode.OFF.value,
+                    seed,
+                    metric,
+                ),
+                headline(
+                    TextMode.CROSS_SPAN_PERMUTE.value,
+                    GeometryMode.ON.value,
+                    seed,
+                    metric,
+                ),
+                headline(
+                    TextMode.CROSS_SPAN_PERMUTE.value,
+                    GeometryMode.OFF.value,
+                    seed,
+                    metric,
+                ),
+            )
+            for seed in seeds
+        ]
+        output[metric] = {
+            "by_seed": [
+                {"seed": seed, "interaction": value}
+                for seed, value in zip(seeds, values, strict=True)
+            ],
+            "mean": float(np.mean(values)),
+        }
+    return output
+
+
 def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
     """Validate two managed lineages and emit a bounded causal verdict."""
 
@@ -335,6 +385,7 @@ def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
     }
     primary_metric = "text.category_span_mrr"
     primary = interactions[primary_metric]["rows"]
+    intervention_seeds = sorted({int(row["seed"]) for row in primary})
     next_layer_values = [row["layers"][-1] for row in primary]
     primary_aa_noise = _metric_aa_noise(ray["rows"], primary_metric)
     noise_floor = _metric_noise_floor(primary_aa_noise)
@@ -409,6 +460,9 @@ def aggregate(ray_run: Path, plain_run: Path) -> dict[str, Any]:
             for metric in beneficial_metrics
         },
         "beneficial_alignment_checks": beneficial_checks,
+        "secondary_ap_interactions": _secondary_ap_interactions(
+            ray["summary"], intervention_seeds
+        ),
         "verdict": verdict,
     }
 

@@ -203,6 +203,27 @@ def test_interaction_aggregation_uses_scene_seed_and_layer_pairs():
     )
 
 
+def test_secondary_ap_interactions_are_kept_out_of_primary_gate():
+    conditions = {}
+    values = {
+        (TextMode.IDENTITY.value, GeometryMode.ON.value): 0.8,
+        (TextMode.IDENTITY.value, GeometryMode.OFF.value): 0.5,
+        (TextMode.CROSS_SPAN_PERMUTE.value, GeometryMode.ON.value): 0.55,
+        (TextMode.CROSS_SPAN_PERMUTE.value, GeometryMode.OFF.value): 0.5,
+    }
+    for (text_mode, geometry_mode), value in values.items():
+        key = f"{text_mode}__{geometry_mode}__seed17__primary"
+        conditions[key] = {"headline": {"ap25": value, "ap50": value}}
+    secondary = aggregate_token_geometry._secondary_ap_interactions(
+        {"conditions": conditions}, [17]
+    )
+    assert secondary["ap25"]["mean"] == pytest.approx(0.25)
+    assert secondary["ap50"]["by_seed"][0]["seed"] == 17
+    assert secondary["ap50"]["by_seed"][0][
+        "interaction"
+    ] == pytest.approx(0.25)
+
+
 def test_format_preserves_view_aligned_visibility_masks():
     data = {
         "intrinsic": np.eye(4, dtype=np.float32)[None],
