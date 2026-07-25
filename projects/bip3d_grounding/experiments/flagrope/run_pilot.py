@@ -54,9 +54,17 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
     CAMERA_CAUSAL_WANDB_GROUP,
     CAMERA_QUALIFICATION_WANDB_GROUP,
     CAMERA_SCALEUP_WANDB_GROUP,
+    FACTORIAL_WANDB_GROUP,
     MECHANISM_WANDB_GROUP,
     initialize_wandb,
     wandb_identity,
+)
+from projects.bip3d_grounding.experiments.flagrope.configs.factorial import (
+    FACTORIAL_ARMS,
+    build_dataset as build_factorial_dataset,
+    build_model as build_factorial_model,
+    build_optimizer as build_factorial_optimizer,
+    resolve_factorial_config,
 )
 from projects.bip3d_grounding.experiments.flagrope.preflight import preflight
 from projects.bip3d_grounding.experiments.flagrope.prepare_panel import (
@@ -72,6 +80,11 @@ from projects.bip3d_grounding.experiments.flagrope.provenance import (
 from projects.bip3d_grounding.plugins.flagrope.camera import (
     CameraFlagRoPEFusion,
     temporary_camera_geometry_strength,
+)
+from projects.bip3d_grounding.plugins.flagrope.proposal import (
+    ProposalFlagRoPEAttention,
+    temporary_proposal_geometry_assignments,
+    temporary_proposal_geometry_strengths,
 )
 from projects.bip3d_grounding.train import MyBatchProcessor
 from robo_orchard_lab.dataset.collates import collate_batch_dict
@@ -148,6 +161,71 @@ RNG_PROTOCOL_VERSION = "camera-causal-v1-post-load-reseed-explicit-loader"
 SCALEUP_RNG_PROTOCOL_VERSION = (
     "camera-scaleup-v1-random-views-isolated-evaluation"
 )
+FACTORIAL_RNG_PROTOCOL_VERSION = (
+    "camera-proposal-factorial-v1-independent-strengths-assignment-controls"
+)
+
+
+def _factorial_intervention_conditions(
+    arm: str,
+) -> tuple[dict[str, float], ...]:
+    """Return the predeclared same-checkpoint conditions for a key arm."""
+
+    if arm == "camera_ray__proposal_off":
+        values = ((camera, 0.0, 0.0) for camera in (0.0, 1.0))
+    elif arm == "camera_off__proposal_dual":
+        values = (
+            (0.0, ray, point) for ray in (0.0, 1.0) for point in (0.0, 1.0)
+        )
+    elif arm == "camera_ray__proposal_dual":
+        values = (
+            (camera, ray, point)
+            for camera in (0.0, 1.0)
+            for ray in (0.0, 1.0)
+            for point in (0.0, 1.0)
+        )
+    else:
+        return ()
+    return tuple(
+        {
+            "camera_strength": camera,
+            "proposal_ray_strength": ray,
+            "proposal_point_strength": point,
+        }
+        for camera, ray, point in values
+    )
+
+
+def _factorial_condition_key(condition: Mapping[str, float]) -> str:
+    return (
+        "camera{camera_strength:.0f}_ray{proposal_ray_strength:.0f}_"
+        "point{proposal_point_strength:.0f}"
+    ).format(**condition)
+
+
+def _factorial_alignment_conditions(arm: str) -> tuple[dict[str, Any], ...]:
+    """Return token-to-geometry assignment controls for the combined arm."""
+
+    if arm != "camera_ray__proposal_dual":
+        return ()
+    return (
+        {"key": "identity", "ray_seed": None, "point_seed": None},
+        {
+            "key": "ray_assignment_shuffle",
+            "ray_seed": 1729,
+            "point_seed": None,
+        },
+        {
+            "key": "point_assignment_shuffle",
+            "ray_seed": None,
+            "point_seed": 3253,
+        },
+        {
+            "key": "ray_point_assignment_shuffle",
+            "ray_seed": 1729,
+            "point_seed": 3253,
+        },
+    )
 
 
 @contextmanager
@@ -215,6 +293,13 @@ def _json_safe(value: Any) -> Any:
 def _load_config(arm: str) -> tuple[dict[str, Any], Any, Any, Any]:
     import importlib
 
+    if arm in FACTORIAL_ARMS:
+        return (
+            resolve_factorial_config(arm),
+            build_factorial_model,
+            build_factorial_dataset,
+            build_factorial_optimizer,
+        )
     module = importlib.import_module(CONFIG_MODULES[arm])
     return (
         copy.deepcopy(module.config),
@@ -224,9 +309,7 @@ def _load_config(arm: str) -> tuple[dict[str, Any], Any, Any, Any]:
     )
 
 
-def _protocol(
-    config: Mapping[str, Any], *, panel_id: str
-) -> dict[str, Any]:
+def _protocol(config: Mapping[str, Any], *, panel_id: str) -> dict[str, Any]:
     return {
         "experiment_suite": config.get("experiment_suite", "pilot"),
         "rng_protocol_version": config.get("rng_protocol_version"),
@@ -259,6 +342,12 @@ def _arm_config(config: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "experiment_arm": config["experiment_arm"],
         "decoder_overrides": config["decoder_overrides"],
+        "factorial_interventions": list(
+            config.get("factorial_interventions", ())
+        ),
+        "factorial_alignment_controls": list(
+            config.get("factorial_alignment_controls", ())
+        ),
     }
 
 
@@ -276,7 +365,7 @@ MECHANISM_ARMS = frozenset(
 
 
 def _allowed_checkpoint_missing_keys(arm: str) -> tuple[str, ...]:
-    if arm in ALL_CAMERA_ARMS:
+    if arm in ALL_CAMERA_ARMS or arm in FACTORIAL_ARMS:
         return tuple(
             f"decoder.layers.*.camera_flagrope.{parameter}"
             for parameter in (
@@ -325,11 +414,16 @@ def build_launch_spec(
         "camera_causal",
         "camera_qualification",
         "camera_scaleup",
+        "factorial",
         "pilot",
     }:
         raise ValueError(f"unknown experiment suite: {suite}")
     if suite == "mechanism" and arm in MECHANISM_ARMS and seed != 0:
         raise ValueError("mechanism screen requires seed 0")
+    if suite == "factorial" and arm not in FACTORIAL_ARMS:
+        raise ValueError("factorial suite requires a factorial arm")
+    if suite == "factorial" and seed != 0:
+        raise ValueError("factorial screen requires seed 0")
     if suite == "camera_causal" and arm not in CAMERA_CAUSAL_ARMS:
         raise ValueError("camera causal suite requires a camera arm")
     if (
@@ -393,6 +487,13 @@ def build_launch_spec(
             prediction_steps=(2400,),
             rng_protocol_version=SCALEUP_RNG_PROTOCOL_VERSION,
         )
+    elif suite == "factorial":
+        config.update(
+            prediction_steps=(200,),
+            rng_protocol_version=FACTORIAL_RNG_PROTOCOL_VERSION,
+            factorial_interventions=_factorial_intervention_conditions(arm),
+            factorial_alignment_controls=_factorial_alignment_conditions(arm),
+        )
     if smoke:
         config.update(
             train_ann_file=manifest["annotations"]["train"]["smoke_output"],
@@ -422,7 +523,7 @@ def build_launch_spec(
             "smoke"
             if smoke
             else "formal"
-            if suite in {"camera_qualification", "camera_scaleup"}
+            if suite in {"camera_qualification", "camera_scaleup", "factorial"}
             else "pilot"
         ),
         "config": config,
@@ -454,6 +555,8 @@ def build_launch_spec(
                 if suite == "camera_qualification"
                 else CAMERA_SCALEUP_WANDB_GROUP
                 if suite == "camera_scaleup"
+                else FACTORIAL_WANDB_GROUP
+                if suite == "factorial"
                 else MECHANISM_WANDB_GROUP
                 if arm in MECHANISM_ARMS
                 else None
@@ -470,6 +573,8 @@ def build_launch_spec(
                         if suite == "camera_qualification"
                         else "camera-scaleup"
                         if suite == "camera_scaleup"
+                        else "camera-proposal-factorial"
+                        if suite == "factorial"
                         else "mechanism-screen"
                     ),
                     "fp32",
@@ -478,7 +583,12 @@ def build_launch_spec(
                 ]
                 if arm in MECHANISM_ARMS
                 or suite
-                in {"camera_causal", "camera_qualification", "camera_scaleup"}
+                in {
+                    "camera_causal",
+                    "camera_qualification",
+                    "camera_scaleup",
+                    "factorial",
+                }
                 else None
             ),
         ),
@@ -579,9 +689,94 @@ def _camera_attention_snapshots(
     return snapshots
 
 
+def _phase_coverage(
+    geometry: Tensor, axes: Tensor, *, prefix: str
+) -> dict[str, float]:
+    phase = torch.einsum("...d,kd->...k", geometry, axes.to(geometry)).float()
+    absolute = phase.abs().flatten()
+    return {
+        f"{prefix}_phase_mean_abs": float(absolute.mean()),
+        f"{prefix}_phase_p50_abs": float(torch.quantile(absolute, 0.50)),
+        f"{prefix}_phase_p95_abs": float(torch.quantile(absolute, 0.95)),
+        f"{prefix}_phase_p99_abs": float(torch.quantile(absolute, 0.99)),
+        f"{prefix}_phase_max_abs": float(absolute.max()),
+        f"{prefix}_phase_token_std_mean": float(
+            phase.std(dim=-2, unbiased=False).mean()
+        ),
+    }
+
+
+def _proposal_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
+    """Summarize proposal phase coverage and token non-degeneracy."""
+
+    rows = []
+    for module_name, module in model.named_modules():
+        if not isinstance(module, ProposalFlagRoPEAttention):
+            continue
+        diagnostics = module.last_diagnostics or {}
+        row = {
+            "module": module_name,
+            "ray_strength": module.ray_strength,
+            "point_strength": module.point_strength,
+            "ray_assignment_seed": module.ray_assignment_seed,
+            "point_assignment_seed": module.point_assignment_seed,
+        }
+        if "attention_entropy" in diagnostics:
+            row["attention_entropy"] = diagnostics["attention_entropy"]
+        if "rays" in diagnostics and module.num_ray_heads:
+            row.update(
+                _phase_coverage(
+                    diagnostics["rays"], module.ray_axes, prefix="ray"
+                )
+            )
+        if "points" in diagnostics and module.num_point_heads:
+            points = diagnostics["points"].float()
+            row.update(
+                _phase_coverage(
+                    diagnostics["points"], module.point_axes, prefix="point"
+                )
+            )
+            row["point_token_std_mean"] = float(
+                points.std(dim=-2, unbiased=False).mean()
+            )
+        anchors = diagnostics.get("anchors")
+        if anchors is not None:
+            row["anchor_token_std_mean"] = float(
+                anchors.float().std(dim=1, unbiased=False).mean()
+            )
+        for channel in ("ray", "point"):
+            assignment = diagnostics.get(f"{channel}_assignment")
+            if assignment is not None:
+                identity = torch.arange(
+                    assignment.numel(), device=assignment.device
+                )
+                row[f"{channel}_assignment_fixed_fraction"] = float(
+                    (assignment == identity).float().mean()
+                )
+        rows.append(row)
+    return rows
+
+
+def _proposal_attention_snapshots(
+    model: torch.nn.Module,
+) -> dict[str, Tensor]:
+    snapshots = {}
+    for module_name, module in model.named_modules():
+        if not isinstance(module, ProposalFlagRoPEAttention):
+            continue
+        probabilities = (module.last_diagnostics or {}).get(
+            "attention_probabilities"
+        )
+        if probabilities is not None:
+            snapshots[module_name] = probabilities.detach().float().cpu()
+    return snapshots
+
+
 def _attention_comparison(
     reference: list[dict[str, Tensor]],
     target: list[dict[str, Tensor]],
+    *,
+    top1_axis_name: str = "camera",
 ) -> dict[str, Any]:
     if len(reference) != len(target):
         raise RuntimeError("geometry evaluations produced different batches")
@@ -627,7 +822,7 @@ def _attention_comparison(
             "mean_absolute_probability_change": (
                 row["absolute_sum"] / row["element_count"]
             ),
-            "top1_camera_flip_fraction": (
+            f"top1_{top1_axis_name}_flip_fraction": (
                 row["top1_flips"] / row["distribution_count"]
             ),
             "attention_distributions": int(row["distribution_count"]),
@@ -647,10 +842,10 @@ def _attention_comparison(
                 ]
             )
         ),
-        "median_top1_camera_flip_fraction": float(
+        f"median_top1_{top1_axis_name}_flip_fraction": float(
             np.median(
                 [
-                    row["top1_camera_flip_fraction"]
+                    row[f"top1_{top1_axis_name}_flip_fraction"]
                     for row in by_module.values()
                 ]
             )
@@ -664,6 +859,16 @@ def _enable_camera_diagnostics(model: torch.nn.Module) -> None:
         if isinstance(fusion, CameraFlagRoPEFusion):
             module.diagnostic_enabled = True
             fusion.diagnostic_enabled = True
+
+
+def _enable_proposal_diagnostics(model: torch.nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, ProposalFlagRoPEAttention):
+            module.diagnostic_enabled = True
+
+
+def _has_attention_snapshots(snapshots: list[dict[str, Tensor]]) -> bool:
+    return bool(snapshots) and all(bool(batch) for batch in snapshots)
 
 
 def _step_eval_frequency(eval_steps, max_step: int) -> int:
@@ -702,12 +907,22 @@ class _PanelTrainer(SimpleTrainer):
         self.prediction_steps = set(
             experiment_config.get("prediction_steps", ())
         )
-        self.diagnostics_enabled = bool(self.geometry_strengths) or (
-            experiment_config.get("experiment_suite")
-            in {"camera_qualification", "camera_scaleup"}
+        self.factorial_interventions = tuple(
+            experiment_config.get("factorial_interventions", ())
+        )
+        self.factorial_alignment_controls = tuple(
+            experiment_config.get("factorial_alignment_controls", ())
+        )
+        experiment_suite = experiment_config.get("experiment_suite")
+        self.diagnostics_enabled = (
+            bool(self.geometry_strengths)
+            or experiment_suite
+            in {"camera_qualification", "camera_scaleup", "factorial"}
+            or bool(self.factorial_interventions)
         )
         if self.diagnostics_enabled:
             _enable_camera_diagnostics(kwargs["model"])
+            _enable_proposal_diagnostics(kwargs["model"])
         clean_loader = condition_loaders["clean"]
         super().__init__(
             val_dataloader=clean_loader,
@@ -728,6 +943,8 @@ class _PanelTrainer(SimpleTrainer):
         )
         diagnostics = []
         attention_snapshots = []
+        proposal_diagnostics = []
+        proposal_attention_snapshots = []
         for batch in self.condition_loaders[name]:
             model_outputs = self.model(batch)
             metric.update(batch, model_outputs)
@@ -736,10 +953,21 @@ class _PanelTrainer(SimpleTrainer):
                 attention_snapshots.append(
                     _camera_attention_snapshots(self.model)
                 )
+                proposal_diagnostics.extend(_proposal_diagnostics(self.model))
+                proposal_attention_snapshots.append(
+                    _proposal_attention_snapshots(self.model)
+                )
         raw_results = list(metric.results)
         values = metric.compute(accelerator=self.accelerator)
         metric.reset()
-        return values, raw_results, diagnostics, attention_snapshots
+        return (
+            values,
+            raw_results,
+            diagnostics,
+            attention_snapshots,
+            proposal_diagnostics,
+            proposal_attention_snapshots,
+        )
 
     @torch.no_grad()
     def eval(self):
@@ -758,10 +986,13 @@ class _PanelTrainer(SimpleTrainer):
             "step": step,
             "conditions": {},
             "geometry_interventions": {},
+            "factorial_interventions": {},
+            "factorial_alignment_controls": {},
         }
         clean_results = None
         clean_cache = None
         clean_diagnostics = []
+        clean_proposal_diagnostics = []
         evaluation_seed = self.seed * 100_000 + int(step)
         save_predictions = step in self.prediction_steps
         geometry_active = (
@@ -777,12 +1008,18 @@ class _PanelTrainer(SimpleTrainer):
                     with temporary_camera_geometry_strength(
                         self.model, strength
                     ):
-                        values, raw_results, diagnostics, snapshots = (
-                            self._evaluate_condition("clean")
-                        )
+                        (
+                            values,
+                            raw_results,
+                            diagnostics,
+                            snapshots,
+                            proposal_diagnostics,
+                            _,
+                        ) = self._evaluate_condition("clean")
                 intervention = {
                     "metrics": _json_safe(values),
                     "camera_diagnostics": diagnostics,
+                    "proposal_diagnostics": proposal_diagnostics,
                 }
                 if save_predictions:
                     intervention["predictions"] = _json_safe(raw_results)
@@ -792,7 +1029,13 @@ class _PanelTrainer(SimpleTrainer):
                 attention_by_strength[float(strength)] = snapshots
                 results_by_strength[float(strength)] = raw_results
                 if strength == 1.0:
-                    clean_cache = (values, raw_results, diagnostics, snapshots)
+                    clean_cache = (
+                        values,
+                        raw_results,
+                        diagnostics,
+                        snapshots,
+                        proposal_diagnostics,
+                    )
                 self.accelerator.log(
                     {
                         f"intervention/strength_{strength}/{key}": value
@@ -814,14 +1057,154 @@ class _PanelTrainer(SimpleTrainer):
                             results_by_strength[0.0], results_by_strength[1.0]
                         )
                     )
+        if self.factorial_interventions and step == max(self.eval_steps):
+            intervention_results = {}
+            camera_attention_by_key = {}
+            proposal_attention_by_key = {}
+            for condition in self.factorial_interventions:
+                key = _factorial_condition_key(condition)
+                with _isolated_evaluation_rng(evaluation_seed):
+                    with (
+                        temporary_camera_geometry_strength(
+                            self.model, condition["camera_strength"]
+                        ),
+                        temporary_proposal_geometry_strengths(
+                            self.model,
+                            ray_strength=condition["proposal_ray_strength"],
+                            point_strength=condition[
+                                "proposal_point_strength"
+                            ],
+                        ),
+                    ):
+                        (
+                            values,
+                            raw_results,
+                            diagnostics,
+                            camera_snapshots,
+                            proposal_diagnostics,
+                            proposal_snapshots,
+                        ) = self._evaluate_condition("clean")
+                intervention_results[key] = raw_results
+                camera_attention_by_key[key] = camera_snapshots
+                proposal_attention_by_key[key] = proposal_snapshots
+                evaluation["factorial_interventions"][key] = {
+                    "strengths": dict(condition),
+                    "metrics": _json_safe(values),
+                    "predictions": _json_safe(raw_results),
+                    "camera_diagnostics": diagnostics,
+                    "proposal_diagnostics": proposal_diagnostics,
+                }
+                self.accelerator.log(
+                    {
+                        f"factorial/{key}/{metric}": value
+                        for metric, value in values.items()
+                        if isinstance(value, (int, float))
+                        and math.isfinite(value)
+                    },
+                    step=step,
+                )
+            reference_key = _factorial_condition_key(
+                self.factorial_interventions[-1]
+            )
+            reference_results = intervention_results[reference_key]
+            for key, results in intervention_results.items():
+                row = evaluation["factorial_interventions"][key]
+                row["stability"] = pilot_metrics.prediction_stability(
+                    reference_results, results
+                )
+                reference_camera = camera_attention_by_key[reference_key]
+                target_camera = camera_attention_by_key[key]
+                if _has_attention_snapshots(
+                    reference_camera
+                ) and _has_attention_snapshots(target_camera):
+                    row["camera_attention_vs_reference"] = (
+                        _attention_comparison(reference_camera, target_camera)
+                    )
+                reference_proposal = proposal_attention_by_key[reference_key]
+                target_proposal = proposal_attention_by_key[key]
+                if _has_attention_snapshots(
+                    reference_proposal
+                ) and _has_attention_snapshots(target_proposal):
+                    row["proposal_attention_vs_reference"] = (
+                        _attention_comparison(
+                            reference_proposal,
+                            target_proposal,
+                            top1_axis_name="proposal",
+                        )
+                    )
+        if self.factorial_alignment_controls and step == max(self.eval_steps):
+            alignment_results = {}
+            alignment_attention = {}
+            for control in self.factorial_alignment_controls:
+                key = control["key"]
+                with _isolated_evaluation_rng(evaluation_seed):
+                    with temporary_proposal_geometry_assignments(
+                        self.model,
+                        ray_seed=control["ray_seed"],
+                        point_seed=control["point_seed"],
+                    ):
+                        (
+                            values,
+                            raw_results,
+                            _,
+                            _,
+                            proposal_diagnostics,
+                            proposal_snapshots,
+                        ) = self._evaluate_condition("clean")
+                alignment_results[key] = raw_results
+                alignment_attention[key] = proposal_snapshots
+                evaluation["factorial_alignment_controls"][key] = {
+                    "assignment": dict(control),
+                    "metrics": _json_safe(values),
+                    "predictions": _json_safe(raw_results),
+                    "proposal_diagnostics": proposal_diagnostics,
+                }
+                self.accelerator.log(
+                    {
+                        f"alignment/{key}/{metric}": value
+                        for metric, value in values.items()
+                        if isinstance(value, (int, float))
+                        and math.isfinite(value)
+                    },
+                    step=step,
+                )
+            identity_results = alignment_results["identity"]
+            identity_attention = alignment_attention["identity"]
+            for key, results in alignment_results.items():
+                row = evaluation["factorial_alignment_controls"][key]
+                row["stability"] = pilot_metrics.prediction_stability(
+                    identity_results, results
+                )
+                target_attention = alignment_attention[key]
+                if _has_attention_snapshots(
+                    identity_attention
+                ) and _has_attention_snapshots(target_attention):
+                    row["proposal_attention_vs_identity"] = (
+                        _attention_comparison(
+                            identity_attention,
+                            target_attention,
+                            top1_axis_name="proposal",
+                        )
+                    )
         for name in condition_names:
             if name == "clean" and clean_cache is not None:
-                values, raw_results, diagnostics, _ = clean_cache
+                (
+                    values,
+                    raw_results,
+                    diagnostics,
+                    _,
+                    proposal_diagnostics,
+                ) = clean_cache
             else:
                 with _isolated_evaluation_rng(evaluation_seed):
-                    values, raw_results, diagnostics, _ = (
-                        self._evaluate_condition(name)
-                    )
+                    (
+                        values,
+                        raw_results,
+                        diagnostics,
+                        _,
+                        proposal_diagnostics,
+                        _,
+                    ) = self._evaluate_condition(name)
             if values is None:
                 continue
             condition = {"metrics": _json_safe(values)}
@@ -830,6 +1213,7 @@ class _PanelTrainer(SimpleTrainer):
             if name == "clean":
                 clean_results = raw_results
                 clean_diagnostics = diagnostics
+                clean_proposal_diagnostics = proposal_diagnostics
             else:
                 if clean_results is None:
                     raise RuntimeError("clean evaluation must precede noise")
@@ -853,6 +1237,7 @@ class _PanelTrainer(SimpleTrainer):
             self.accelerator.log(logged, step=step)
         if self.diagnostics_enabled:
             evaluation["camera_diagnostics"] = clean_diagnostics
+            evaluation["proposal_diagnostics"] = clean_proposal_diagnostics
             diagnostic_log = {}
             for layer_index, row in enumerate(
                 evaluation["camera_diagnostics"]
@@ -883,6 +1268,34 @@ class _PanelTrainer(SimpleTrainer):
                     diagnostic_log[
                         f"camera/layer_{layer_index}/grad_{key}"
                     ] = value
+            proposal_diagnostic_keys = (
+                "attention_entropy",
+                "ray_phase_mean_abs",
+                "ray_phase_p50_abs",
+                "ray_phase_p95_abs",
+                "ray_phase_p99_abs",
+                "ray_phase_max_abs",
+                "ray_phase_token_std_mean",
+                "point_phase_mean_abs",
+                "point_phase_p50_abs",
+                "point_phase_p95_abs",
+                "point_phase_p99_abs",
+                "point_phase_max_abs",
+                "point_phase_token_std_mean",
+                "point_token_std_mean",
+                "anchor_token_std_mean",
+            )
+            for layer_index, row in enumerate(
+                evaluation["proposal_diagnostics"]
+            ):
+                for key in proposal_diagnostic_keys:
+                    value = row.get(key)
+                    if isinstance(value, (int, float)) and math.isfinite(
+                        value
+                    ):
+                        diagnostic_log[
+                            f"proposal/layer_{layer_index}/{key}"
+                        ] = value
             self.accelerator.log(diagnostic_log, step=step)
         self.run_payload["evaluation_history"].append(evaluation)
         if step == max(self.eval_steps):
@@ -935,9 +1348,10 @@ def _compress_result_artifact(result_path: Path) -> Path:
     artifact_path = result_path.with_suffix(result_path.suffix + ".gz")
     temporary_path = artifact_path.with_suffix(artifact_path.suffix + ".tmp")
     try:
-        with result_path.open("rb") as source, temporary_path.open(
-            "wb"
-        ) as output:
+        with (
+            result_path.open("rb") as source,
+            temporary_path.open("wb") as output,
+        ):
             with gzip.GzipFile(
                 filename="", mode="wb", fileobj=output, mtime=0
             ) as compressed:
@@ -946,6 +1360,25 @@ def _compress_result_artifact(result_path: Path) -> Path:
     finally:
         temporary_path.unlink(missing_ok=True)
     return artifact_path
+
+
+def _final_checkpoint_evidence(
+    checkpoint_dir: Path, *, artifact_dir: Path
+) -> dict[str, Any]:
+    """Require one content-identical final model and record its digest."""
+
+    model_paths = sorted(checkpoint_dir.glob("**/model.safetensors"))
+    if not model_paths:
+        raise RuntimeError("factorial run produced no final model checkpoint")
+    digests = {file_sha256(path) for path in model_paths}
+    if len(digests) != 1:
+        raise RuntimeError(
+            "factorial run produced conflicting final checkpoints"
+        )
+    return {
+        "sha256": digests.pop(),
+        "paths": [str(path.relative_to(artifact_dir)) for path in model_paths],
+    }
 
 
 def _finish_tracking(accelerator: Accelerator, *, succeeded: bool) -> None:
@@ -1098,6 +1531,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
         if config.get("experiment_suite") in {
             "camera_qualification",
             "camera_scaleup",
+            "factorial",
         }:
             hooks.append(
                 SaveModelConfig(
@@ -1129,6 +1563,11 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
         )
         trainer.eval()
         trainer()
+        if config.get("experiment_suite") == "factorial":
+            run_payload["final_checkpoint"] = _final_checkpoint_evidence(
+                Path(environment["WORKSPACE_CHECKPOINT_DIR"]),
+                artifact_dir=artifact_dir,
+            )
         run_payload["runtime_seconds"] = time.monotonic() - started
         run_payload["peak_cuda_memory_bytes"] = (
             torch.cuda.max_memory_allocated()
@@ -1152,6 +1591,15 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 "peak_cuda_memory_bytes": run_payload[
                     "peak_cuda_memory_bytes"
                 ],
+                **(
+                    {
+                        "final_checkpoint_sha256": run_payload[
+                            "final_checkpoint"
+                        ]["sha256"]
+                    }
+                    if "final_checkpoint" in run_payload
+                    else {}
+                ),
             }
         )
         for condition_name, condition in run_payload["conditions"].items():
@@ -1180,7 +1628,11 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arm", choices=sorted(CONFIG_MODULES), required=True)
+    parser.add_argument(
+        "--arm",
+        choices=sorted(set(CONFIG_MODULES) | FACTORIAL_ARMS),
+        required=True,
+    )
     parser.add_argument("--seed", type=int, choices=(0, 1, 2), required=True)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--check-only", action="store_true")
@@ -1191,6 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
             "camera_causal",
             "camera_qualification",
             "camera_scaleup",
+            "factorial",
             "pilot",
         ),
         default="mechanism",

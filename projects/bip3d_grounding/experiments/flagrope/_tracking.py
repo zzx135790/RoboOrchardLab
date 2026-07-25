@@ -26,13 +26,10 @@ from accelerate import Accelerator
 WANDB_GROUP = "bip3d-scannet6-flagrope-pilot-v2"
 MECHANISM_WANDB_GROUP = "bip3d-scannet6-flagrope-mechanism-v1"
 CAMERA_CAUSAL_WANDB_GROUP = "bip3d-scannet6-camera-geometry-causal-v1"
-CAMERA_QUALIFICATION_WANDB_GROUP = (
-    "bip3d-scannet6-camera-mechanism-v2"
-)
+CAMERA_QUALIFICATION_WANDB_GROUP = "bip3d-scannet6-camera-mechanism-v2"
 CAMERA_SCALEUP_WANDB_GROUP = "bip3d-scannet60-camera-geometry-v1"
-TOKEN_GEOMETRY_WANDB_GROUP = (
-    "bip3d-scannet6-token-geometry-causal-v1"
-)
+TOKEN_GEOMETRY_WANDB_GROUP = "bip3d-scannet6-token-geometry-causal-v1"
+FACTORIAL_WANDB_GROUP = "bip3d-scannet6-camera-proposal-factorial-v1"
 WANDB_PROJECT = "tokenmap-flag-rope"
 
 __all__ = [
@@ -42,6 +39,7 @@ __all__ = [
     "CAMERA_QUALIFICATION_WANDB_GROUP",
     "CAMERA_SCALEUP_WANDB_GROUP",
     "TOKEN_GEOMETRY_WANDB_GROUP",
+    "FACTORIAL_WANDB_GROUP",
     "WANDB_PROJECT",
     "initialize_wandb",
     "wandb_identity",

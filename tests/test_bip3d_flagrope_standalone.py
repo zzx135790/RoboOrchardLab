@@ -202,6 +202,156 @@ def test_inactive_proposal_layer_is_exact_upstream_mha():
     torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
 
 
+def test_zero_strength_proposal_attention_is_exact_upstream_mha():
+    torch.manual_seed(18)
+    scoped = proposal.ProposalFlagRoPEAttention(
+        ray_strength=0.0, point_strength=0.0
+    )
+    baseline = proposal.ProposalFlagRoPEAttention(enabled=False)
+    baseline.load_state_dict(scoped.state_dict())
+    query = torch.randn(1, 4, 256)
+    query_pos = torch.randn_like(query)
+    context = _context(
+        torch.randn(1, 4, 9), inputs=_inputs(batch=1, cameras=2)
+    )
+
+    actual = scoped(query=query, query_pos=query_pos, decoder_context=context)
+    expected = baseline(
+        query=query, query_pos=query_pos, decoder_context=context
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+    assert "_ray_strength" not in scoped.state_dict()
+    assert "_point_strength" not in scoped.state_dict()
+
+
+def test_zero_strength_proposal_attention_clears_stale_diagnostics():
+    layer = proposal.ProposalFlagRoPEAttention()
+    layer.diagnostic_enabled = True
+    layer.last_diagnostics = {"attention_probabilities": torch.ones(1)}
+    layer.set_geometry_strengths(ray_strength=0.0, point_strength=0.0)
+
+    layer(query=torch.randn(1, 4, 256))
+
+    assert layer.last_diagnostics is None
+
+
+def test_proposal_geometry_strengths_control_independent_head_slots():
+    layer = proposal.ProposalFlagRoPEAttention(
+        embed_dims=16,
+        num_heads=4,
+        num_content_heads=2,
+        num_ray_heads=1,
+        num_point_heads=1,
+    )
+    value = torch.arange(64, dtype=torch.float32).reshape(1, 4, 4, 4)
+    rays = torch.tensor([[[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]] * 4])
+    points = torch.tensor([[[1.0, 2.0, 3.0]] * 4])
+
+    ray_only = layer._apply_geometry(
+        value,
+        rays,
+        points,
+        ray_phase_scale=1.0,
+        point_phase_scale=0.0,
+    )
+    point_only = layer._apply_geometry(
+        value,
+        rays,
+        points,
+        ray_phase_scale=0.0,
+        point_phase_scale=1.0,
+    )
+
+    torch.testing.assert_close(ray_only[:, :2], value[:, :2])
+    torch.testing.assert_close(ray_only[:, 3], value[:, 3])
+    assert not torch.equal(ray_only[:, 2], value[:, 2])
+    torch.testing.assert_close(point_only[:, :3], value[:, :3])
+    assert not torch.equal(point_only[:, 3], value[:, 3])
+
+
+def test_temporary_proposal_strengths_restore_after_failure():
+    layer = proposal.ProposalFlagRoPEAttention(
+        ray_strength=1.0, point_strength=0.5
+    )
+
+    with pytest.raises(RuntimeError, match="stop"):
+        with proposal.temporary_proposal_geometry_strengths(
+            layer, ray_strength=0.25, point_strength=0.75
+        ):
+            assert layer.ray_strength == pytest.approx(0.25)
+            assert layer.point_strength == pytest.approx(0.75)
+            raise RuntimeError("stop")
+
+    assert layer.ray_strength == pytest.approx(1.0)
+    assert layer.point_strength == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="ray_strength"):
+        layer.set_geometry_strengths(ray_strength=-0.1)
+
+
+def test_proposal_diagnostics_capture_attention_and_phase_geometry():
+    torch.manual_seed(19)
+    layer = proposal.ProposalFlagRoPEAttention()
+    layer.eval()
+    layer.diagnostic_enabled = True
+    context = _context(
+        torch.randn(1, 4, 9), inputs=_inputs(batch=1, cameras=2)
+    )
+
+    layer(query=torch.randn(1, 4, 256), decoder_context=context)
+
+    diagnostics = layer.last_diagnostics
+    assert diagnostics is not None
+    probabilities = diagnostics["attention_probabilities"]
+    torch.testing.assert_close(
+        probabilities.sum(dim=-1), torch.ones_like(probabilities[..., 0])
+    )
+    assert diagnostics["attention_entropy"] > 0.0
+    assert diagnostics["ray_assignment"] is None
+    assert diagnostics["point_assignment"] is None
+
+
+def test_proposal_geometry_assignment_shuffles_are_independent_and_restored():
+    torch.manual_seed(20)
+    layer = proposal.ProposalFlagRoPEAttention(point_strength=0.0)
+    layer.eval()
+    layer.diagnostic_enabled = True
+    query = torch.randn(1, 4, 256)
+    context = _context(
+        torch.randn(1, 4, 9), inputs=_inputs(batch=1, cameras=2)
+    )
+    identity = layer(query=query, decoder_context=context)
+
+    with proposal.temporary_proposal_geometry_assignments(
+        layer, point_seed=11
+    ):
+        point_shuffled = layer(query=query, decoder_context=context)
+
+    torch.testing.assert_close(point_shuffled, identity, atol=0.0, rtol=0.0)
+
+    with proposal.temporary_proposal_geometry_assignments(layer, ray_seed=7):
+        ray_shuffled = layer(query=query, decoder_context=context)
+        ray_assignment = layer.last_diagnostics["ray_assignment"]
+        point_assignment = layer.last_diagnostics["point_assignment"]
+        assert ray_assignment is not None
+        assert point_assignment is None
+        assert not torch.equal(ray_assignment, torch.arange(4))
+
+    assert not torch.equal(ray_shuffled, identity)
+
+    assert layer.ray_assignment_seed is None
+    assert layer.point_assignment_seed is None
+    with pytest.raises(RuntimeError, match="stop"):
+        with proposal.temporary_proposal_geometry_assignments(
+            layer, point_seed=11
+        ):
+            assert layer.ray_assignment_seed is None
+            assert layer.point_assignment_seed == 11
+            raise RuntimeError("stop")
+    assert layer.ray_assignment_seed is None
+    assert layer.point_assignment_seed is None
+
+
 def test_analytic_pose_cf_rejects_world_fixed_proposals():
     layer = proposal.ProposalFlagRoPEAttention(
         uncertainty_adapter={"type": "analytic_pose_cf"}

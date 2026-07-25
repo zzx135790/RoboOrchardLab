@@ -180,7 +180,8 @@ class CameraFlagRoPEFusion(FlagRoPECore):
             query,
             query_rays,
             query_points,
-            phase_scale=self._geometry_strength,
+            ray_phase_scale=self._geometry_strength,
+            point_phase_scale=self._geometry_strength,
         )
 
         expanded_sigma = None
@@ -204,7 +205,8 @@ class CameraFlagRoPEFusion(FlagRoPECore):
             geometry.points,
             ray_scale=ray_scale,
             point_scale=point_scale,
-            phase_scale=self._geometry_strength,
+            ray_phase_scale=self._geometry_strength,
+            point_phase_scale=self._geometry_strength,
         )
         if self.diagnostic_enabled:
             logits = torch.matmul(query, key.transpose(-1, -2)) / math.sqrt(
