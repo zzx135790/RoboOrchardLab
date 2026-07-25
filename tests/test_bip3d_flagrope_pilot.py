@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 import fnmatch
+import gzip
 import hashlib
 import json
 import pickle
@@ -555,6 +556,18 @@ def test_wandb_identity_is_derived_from_managed_run(tmp_path):
     assert identity["id"] == "bip3d-run-123"
     assert identity["mode"] == "online"
     assert identity["resume"] == "never"
+
+
+def test_result_artifact_copy_is_lossless_compressed_json(tmp_path):
+    result_path = tmp_path / "result.json"
+    payload = (b'{"predictions": [' + b'"repeated",' * 100_000 + b"]}\n")
+    result_path.write_bytes(payload)
+
+    artifact_path = run_pilot._compress_result_artifact(result_path)
+
+    assert artifact_path == tmp_path / "result.json.gz"
+    assert gzip.decompress(artifact_path.read_bytes()) == payload
+    assert artifact_path.stat().st_size < result_path.stat().st_size
 
 
 def test_mechanism_launch_rejects_nonzero_seed_before_preflight(monkeypatch):

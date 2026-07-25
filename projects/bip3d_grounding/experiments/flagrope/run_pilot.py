@@ -20,12 +20,14 @@ from __future__ import annotations
 import argparse
 import copy
 import fnmatch
+import gzip
 import hashlib
 import json
 import logging
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from contextlib import ExitStack, contextmanager
@@ -653,6 +655,25 @@ def _log_result_artifact(accelerator: Accelerator, paths: list[Path]) -> None:
     run.log_artifact(artifact)
 
 
+def _compress_result_artifact(result_path: Path) -> Path:
+    """Create a deterministic gzip copy for bounded W&B transfer."""
+
+    artifact_path = result_path.with_suffix(result_path.suffix + ".gz")
+    temporary_path = artifact_path.with_suffix(artifact_path.suffix + ".tmp")
+    try:
+        with result_path.open("rb") as source, temporary_path.open(
+            "wb"
+        ) as output:
+            with gzip.GzipFile(
+                filename="", mode="wb", fileobj=output, mtime=0
+            ) as compressed:
+                shutil.copyfileobj(source, compressed)
+        os.replace(temporary_path, artifact_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    return artifact_path
+
+
 def _finish_tracking(accelerator: Accelerator, *, succeeded: bool) -> None:
     """Finish W&B with a terminal code without masking an active failure."""
 
@@ -856,12 +877,13 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             + "\n",
             encoding="utf-8",
         )
+        result_artifact_path = _compress_result_artifact(result_path)
         _log_result_artifact(
             accelerator,
             [
                 resolved_config_path,
                 load_report_path,
-                result_path,
+                result_artifact_path,
                 MANIFEST_PATH,
             ],
         )
