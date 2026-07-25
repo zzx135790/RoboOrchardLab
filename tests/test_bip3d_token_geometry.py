@@ -41,7 +41,10 @@ from projects.bip3d_grounding.experiments.flagrope.token_geometry import (
 from projects.bip3d_grounding.plugins.flagrope.camera import (
     CameraFlagRoPEFusion,
 )
-from robo_orchard_lab.dataset.embodiedscan.transforms import Format
+from robo_orchard_lab.dataset.embodiedscan.transforms import (
+    CategoryGroundingDataPrepare,
+    Format,
+)
 
 GeometryMode = token_geometry_runtime.GeometryMode
 TextMode = token_geometry_runtime.TextMode
@@ -210,6 +213,29 @@ def test_format_preserves_view_aligned_visibility_masks():
     output = Format()(data)
     assert output["visible_instance_masks"].dtype is torch.bool
     assert output["visible_instance_masks"].tolist() == [
+        [True, False],
+        [False, True],
+    ]
+
+
+def test_category_filter_keeps_per_view_visibility_aligned():
+    data = {
+        "ann_info": {
+            "gt_bboxes_3d": np.zeros((3, 9), dtype=np.float32),
+            "gt_labels_3d": np.array([0, -1, 1], dtype=np.int64),
+            "gt_names": ["a", "others", "b"],
+            "visible_instance_masks": np.array(
+                [[True, False], [True, True], [False, True]], dtype=bool
+            ),
+        }
+    }
+    output = CategoryGroundingDataPrepare(
+        training=False, classes=("a", "b"), filter_others=True
+    )(data)
+    ann_info = output["ann_info"]
+    assert ann_info["gt_bboxes_3d"].shape[0] == 2
+    assert ann_info["gt_labels_3d"].tolist() == [0, 1]
+    assert ann_info["visible_instance_masks"].tolist() == [
         [True, False],
         [False, True],
     ]

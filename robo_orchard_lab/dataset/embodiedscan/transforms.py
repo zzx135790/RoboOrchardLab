@@ -233,12 +233,16 @@ class CategoryGroundingDataPrepare:
         self.instance_mask_key = instance_mask_key
 
     def __call__(self, data):
-        if "ann_info" in data and "visible_instance_masks" in data["ann_info"]:
-            visible_instance_masks = data["ann_info"]["visible_instance_masks"]
-            if visible_instance_masks.ndim == 2:
-                visible_instance_masks = visible_instance_masks.any(axis=1)
-
         flag = "ann_info" in data and "gt_labels_3d" in data["ann_info"]
+        visible_by_view = None
+        visible_instance_masks = None
+        if flag and self.instance_mask_key in data["ann_info"]:
+            visible_by_view = data["ann_info"][self.instance_mask_key]
+            visible_instance_masks = (
+                visible_by_view.any(axis=1)
+                if visible_by_view.ndim == 2
+                else visible_by_view
+            )
 
         if flag:
             ann_info = data["ann_info"]
@@ -247,7 +251,9 @@ class CategoryGroundingDataPrepare:
                 mask = ann_info["gt_labels_3d"] >= 0
                 ann_info["gt_labels_3d"] = ann_info["gt_labels_3d"][mask]
                 ann_info["gt_bboxes_3d"] = ann_info["gt_bboxes_3d"][mask]
-                visible_instance_masks = visible_instance_masks[mask]
+                if visible_instance_masks is not None:
+                    visible_instance_masks = visible_instance_masks[mask]
+                    visible_by_view = visible_by_view[mask]
                 gt_names = [x for i, x in enumerate(gt_names) if mask[i]]
 
         if self.z_range is not None and self.training and flag:
@@ -257,19 +263,30 @@ class CategoryGroundingDataPrepare:
             )
             ann_info["gt_labels_3d"] = ann_info["gt_labels_3d"][mask]
             ann_info["gt_bboxes_3d"] = ann_info["gt_bboxes_3d"][mask]
-            visible_instance_masks = visible_instance_masks[mask]
+            if visible_instance_masks is not None:
+                visible_instance_masks = visible_instance_masks[mask]
+                visible_by_view = visible_by_view[mask]
             gt_names = [x for i, x in enumerate(gt_names) if mask[i]]
 
         if self.filter_invisible and self.training and flag:
+            if visible_instance_masks is None:
+                raise ValueError(
+                    f"ann_info[{self.instance_mask_key!r}] is required "
+                    "when filter_invisible=True"
+                )
             ann_info["gt_labels_3d"] = ann_info["gt_labels_3d"][
                 visible_instance_masks
             ]
             ann_info["gt_bboxes_3d"] = ann_info["gt_bboxes_3d"][
                 visible_instance_masks
             ]
+            visible_by_view = visible_by_view[visible_instance_masks]
             gt_names = [
                 x for i, x in enumerate(gt_names) if visible_instance_masks[i]
             ]
+
+        if flag and visible_by_view is not None:
+            ann_info[self.instance_mask_key] = visible_by_view
 
         if self.training and flag:
             ann_info["gt_names"] = gt_names
