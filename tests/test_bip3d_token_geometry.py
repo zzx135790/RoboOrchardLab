@@ -252,7 +252,11 @@ class _TextLayer(nn.Module):
 
 class _RefineLayer(nn.Module):
     def forward(self, instance_feature, anchor, text_feature=None, **kwargs):
-        logits = instance_feature @ text_feature.transpose(-1, -2)
+        logits = (
+            None
+            if text_feature is None
+            else instance_feature @ text_feature.transpose(-1, -2)
+        )
         return anchor, logits
 
 
@@ -320,6 +324,7 @@ class _Decoder(nn.Module):
         prediction, classification = self.refine(
             instance, anchor, text_feature=text_dict["embedded"]
         )
+        self.refine(instance, anchor)
         return {
             "prediction": [prediction],
             "classification": [classification],
@@ -378,6 +383,20 @@ def test_session_restores_fusion_state_after_exception():
         is original_parent_diagnostic
     )
     assert not fusion._forward_pre_hooks
+
+
+def test_classifier_session_ignores_anchor_only_refine_call():
+    model = _Model().eval()
+    with TokenGeometrySession(
+        model,
+        text_mode=TextMode.CLASSIFIER_SPAN_PERMUTE,
+        geometry_mode=GeometryMode.ON,
+        seed=29,
+    ) as session:
+        model.decoder(text_dict=_text_dict(), inputs=_runtime_inputs())
+        capture = session.capture()
+    assert len(capture.classifications) == 1
+    assert capture.span_permutations[0].destination_to_source == (1, 0)
 
 
 def test_plain_geometry_shuffle_is_an_exact_noop_and_aa_is_exact():

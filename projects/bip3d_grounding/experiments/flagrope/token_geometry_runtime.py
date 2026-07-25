@@ -327,7 +327,7 @@ class TokenGeometrySession:
         updated = dict(kwargs)
         text_feature = updated.get("text_feature")
         if text_feature is None:
-            raise RuntimeError("refine classifier text_feature is required")
+            return args, kwargs
         updated["text_feature"] = self._permute_batch_features(text_feature)
         return args, updated
 
