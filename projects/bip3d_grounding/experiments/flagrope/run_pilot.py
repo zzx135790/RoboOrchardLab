@@ -429,6 +429,9 @@ def _camera_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
             "attention_entropy",
             "update_norm",
             "summary_norm",
+            "valid_camera_count_mean",
+            "valid_camera_count_max",
+            "multi_camera_query_fraction",
         ):
             if key in diagnostics:
                 row[key] = diagnostics[key]
@@ -603,6 +606,9 @@ class _PanelTrainer(SimpleTrainer):
                     "summary_norm",
                     "ray_phase_mean_abs",
                     "ray_phase_max_abs",
+                    "valid_camera_count_mean",
+                    "valid_camera_count_max",
+                    "multi_camera_query_fraction",
                 ):
                     value = row.get(key)
                     if isinstance(value, (int, float)) and math.isfinite(

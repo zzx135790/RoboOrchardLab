@@ -670,6 +670,18 @@ def test_camera_diagnostics_enable_parent_and_nested_fusion():
 
     assert parent.diagnostic_enabled is True
     assert parent.camera_flagrope.diagnostic_enabled is True
+    parent.camera_flagrope(
+        torch.randn(1, 2, 3, 16),
+        torch.randn(1, 2, 9),
+        torch.eye(4).repeat(1, 3, 1, 1),
+        camera_valid=torch.tensor(
+            [[[True, False, False], [True, True, False]]]
+        ),
+    )
+    diagnostics = run_pilot._camera_diagnostics(parent)[0]
+    assert diagnostics["valid_camera_count_mean"] == 1.5
+    assert diagnostics["valid_camera_count_max"] == 2
+    assert diagnostics["multi_camera_query_fraction"] == 0.5
 
 
 def test_required_wandb_initialization_failure_is_explicit(tmp_path):

@@ -157,6 +157,21 @@ class CameraFlagRoPEFusion(FlagRoPECore):
                 "scene_scale": geometry.scene_scale.detach(),
                 "geometry_strength": self.geometry_strength,
             }
+            if camera_valid is not None:
+                valid_camera_count = camera_valid.sum(dim=-1).float()
+                self.last_diagnostics.update(
+                    {
+                        "valid_camera_count_mean": float(
+                            valid_camera_count.mean()
+                        ),
+                        "valid_camera_count_max": float(
+                            valid_camera_count.max()
+                        ),
+                        "multi_camera_query_fraction": float(
+                            (valid_camera_count > 1).float().mean()
+                        ),
+                    }
+                )
         diagonal = torch.arange(num_cameras, device=summaries.device)
         query_rays = geometry.rays[:, diagonal, diagonal].unsqueeze(2)
         query_points = geometry.points[:, diagonal, diagonal].unsqueeze(2)
