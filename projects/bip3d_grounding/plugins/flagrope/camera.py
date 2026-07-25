@@ -224,7 +224,12 @@ class CameraFlagRoPEFusion(FlagRoPECore):
                     torch.finfo(probabilities.dtype).tiny
                 ).log()
             ).sum(dim=-1)
-            self.last_diagnostics["attention_entropy"] = float(entropy.mean())
+            self.last_diagnostics.update(
+                {
+                    "attention_entropy": float(entropy.mean()),
+                    "attention_probabilities": probabilities.detach(),
+                }
+            )
         mask = None
         fully_invalid = None
         if camera_valid is not None:

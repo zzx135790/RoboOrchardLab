@@ -45,12 +45,15 @@ from accelerate.utils import (
     set_seed,
 )
 from safetensors.torch import load_model
+from torch import Tensor
 
 from projects.bip3d_grounding.experiments.flagrope import (
     metrics as pilot_metrics,
 )
 from projects.bip3d_grounding.experiments.flagrope._tracking import (
     CAMERA_CAUSAL_WANDB_GROUP,
+    CAMERA_QUALIFICATION_WANDB_GROUP,
+    CAMERA_SCALEUP_WANDB_GROUP,
     MECHANISM_WANDB_GROUP,
     initialize_wandb,
     wandb_identity,
@@ -58,6 +61,7 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
 from projects.bip3d_grounding.experiments.flagrope.preflight import preflight
 from projects.bip3d_grounding.experiments.flagrope.prepare_panel import (
     MANIFEST_PATH,
+    _load_manifest,
 )
 from projects.bip3d_grounding.experiments.flagrope.provenance import (
     canonical_sha256,
@@ -75,6 +79,7 @@ from robo_orchard_lab.dataset.embodiedscan.metrics import DetMetric
 from robo_orchard_lab.pipeline import SimpleTrainer
 from robo_orchard_lab.pipeline.hooks import (
     LossTrackerConfig,
+    SaveModelConfig,
     StatsMonitorConfig,
 )
 from robo_orchard_lab.utils import log_basic_config
@@ -113,10 +118,36 @@ CONFIG_MODULES = {
     "camera_ray": (
         "projects.bip3d_grounding.experiments.flagrope.configs.camera_ray"
     ),
+    "camera_off_scale": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "camera_off_scale"
+    ),
+    "camera_plain_gate05": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "camera_plain_gate05"
+    ),
+    "camera_ray_gate05_lowfreq": (
+        "projects.bip3d_grounding.experiments.flagrope.configs."
+        "camera_ray_gate05_lowfreq"
+    ),
 }
 
 CAMERA_CAUSAL_ARMS = frozenset({"camera_off", "camera_plain", "camera_ray"})
+CAMERA_QUALIFICATION_ARMS = frozenset(
+    {"camera_plain_gate05", "camera_ray_gate05_lowfreq"}
+)
+CAMERA_SCALEUP_ARMS = frozenset(
+    {
+        "camera_off_scale",
+        "camera_plain_gate05",
+        "camera_ray_gate05_lowfreq",
+    }
+)
+ALL_CAMERA_ARMS = CAMERA_CAUSAL_ARMS | CAMERA_SCALEUP_ARMS
 RNG_PROTOCOL_VERSION = "camera-causal-v1-post-load-reseed-explicit-loader"
+SCALEUP_RNG_PROTOCOL_VERSION = (
+    "camera-scaleup-v1-random-views-isolated-evaluation"
+)
 
 
 @contextmanager
@@ -193,11 +224,13 @@ def _load_config(arm: str) -> tuple[dict[str, Any], Any, Any, Any]:
     )
 
 
-def _protocol(config: Mapping[str, Any]) -> dict[str, Any]:
+def _protocol(
+    config: Mapping[str, Any], *, panel_id: str
+) -> dict[str, Any]:
     return {
         "experiment_suite": config.get("experiment_suite", "pilot"),
         "rng_protocol_version": config.get("rng_protocol_version"),
-        "panel": "scannet6-v1",
+        "panel": panel_id,
         "max_step": config["max_step"],
         "batch_size": config["batch_size"],
         "train_views": config["train_num_views"],
@@ -214,6 +247,10 @@ def _protocol(config: Mapping[str, Any]) -> dict[str, Any]:
         "grad_clip_norm": 10.0,
         "eval_steps": list(config["eval_steps"]),
         "geometry_strengths": list(config.get("geometry_strengths", ())),
+        "geometry_eval_steps": list(
+            config.get("geometry_eval_steps", config["eval_steps"])
+        ),
+        "prediction_steps": list(config.get("prediction_steps", ())),
         "final_noise_conditions": config["final_noise_conditions"],
     }
 
@@ -232,12 +269,14 @@ MECHANISM_ARMS = frozenset(
         "proposal_first_layer",
         "camera_plain",
         "camera_ray",
+        "camera_plain_gate05",
+        "camera_ray_gate05_lowfreq",
     }
 )
 
 
 def _allowed_checkpoint_missing_keys(arm: str) -> tuple[str, ...]:
-    if arm in CAMERA_CAUSAL_ARMS:
+    if arm in ALL_CAMERA_ARMS:
         return tuple(
             f"decoder.layers.*.camera_flagrope.{parameter}"
             for parameter in (
@@ -277,21 +316,43 @@ def build_launch_spec(
     smoke: bool,
     environment: Mapping[str, str],
     suite: str = "mechanism",
+    manifest_path: Path = MANIFEST_PATH,
 ) -> dict[str, Any]:
     """Resolve config, provenance, output paths, and W&B identity."""
 
-    if suite not in {"mechanism", "camera_causal", "pilot"}:
+    if suite not in {
+        "mechanism",
+        "camera_causal",
+        "camera_qualification",
+        "camera_scaleup",
+        "pilot",
+    }:
         raise ValueError(f"unknown experiment suite: {suite}")
     if suite == "mechanism" and arm in MECHANISM_ARMS and seed != 0:
         raise ValueError("mechanism screen requires seed 0")
     if suite == "camera_causal" and arm not in CAMERA_CAUSAL_ARMS:
         raise ValueError("camera causal suite requires a camera arm")
+    if (
+        suite == "camera_qualification"
+        and arm not in CAMERA_QUALIFICATION_ARMS
+    ):
+        raise ValueError("camera qualification requires a qualification arm")
+    if suite == "camera_qualification" and seed != 0:
+        raise ValueError("camera qualification requires seed 0")
+    if suite == "camera_scaleup" and arm not in CAMERA_SCALEUP_ARMS:
+        raise ValueError("camera scale-up requires a scale-up arm")
     if arm == "camera_off" and suite != "camera_causal":
         raise ValueError("camera_off is reserved for the camera causal suite")
-    readiness = preflight(environment, require_runtime_paths=True)
+    manifest_path = manifest_path.resolve()
+    manifest = _load_manifest(manifest_path)
+    readiness = preflight(
+        environment,
+        require_runtime_paths=True,
+        manifest_path=manifest_path,
+    )
     if readiness["status"] != "ready":
         raise RuntimeError(
-            "BIP3D ScanNet6 preflight failed: "
+            "BIP3D ScanNet subset preflight failed: "
             + json.dumps(readiness["checks"], sort_keys=True)
         )
     config, _, _, _ = _load_config(arm)
@@ -308,12 +369,34 @@ def build_launch_spec(
         config.update(
             eval_steps=(0, 25, 50, 75, 100, 125, 150, 175, 200),
             geometry_strengths=(0.0, 0.25, 0.5, 1.0),
+            geometry_eval_steps=(0, 25, 50, 75, 100, 125, 150, 175, 200),
+            prediction_steps=(200,),
             rng_protocol_version=RNG_PROTOCOL_VERSION,
+        )
+    elif suite == "camera_qualification":
+        config.update(
+            eval_steps=(0, 50, 100, 200),
+            geometry_strengths=(0.0, 1.0),
+            geometry_eval_steps=(0, 50, 100, 200),
+            prediction_steps=(200,),
+            rng_protocol_version=SCALEUP_RNG_PROTOCOL_VERSION,
+        )
+    elif suite == "camera_scaleup":
+        config.update(
+            train_ann_file=manifest["annotations"]["train"]["output"],
+            val_ann_file=manifest["annotations"]["val"]["output"],
+            train_sample_mode="random",
+            max_step=2400,
+            eval_steps=(0, 1200, 2400),
+            geometry_strengths=(0.0, 1.0),
+            geometry_eval_steps=(2400,),
+            prediction_steps=(2400,),
+            rng_protocol_version=SCALEUP_RNG_PROTOCOL_VERSION,
         )
     if smoke:
         config.update(
-            train_ann_file="embodiedscan/embodiedscan_infos_train_smoke.pkl",
-            val_ann_file="embodiedscan/embodiedscan_infos_val_smoke.pkl",
+            train_ann_file=manifest["annotations"]["train"]["smoke_output"],
+            val_ann_file=manifest["annotations"]["val"]["smoke_output"],
             train_num_views=1,
             max_num_views=1,
             val_num_views=1,
@@ -321,19 +404,27 @@ def build_launch_spec(
             max_step=1,
             eval_steps=(0, 1),
             final_noise_conditions={},
+            geometry_eval_steps=(0, 1),
+            prediction_steps=(1,),
         )
     artifact_dir = Path(environment["WORKSPACE_ARTIFACT_DIR"])
     checkpoint_path = Path(environment["BIP3D_PRETRAINED_CHECKPOINT"])
     bert_path = Path(environment["BIP3D_BERT_CHECKPOINT"])
     anchor_path = Path(environment["BIP3D_ANCHOR_FILE"])
     source = _managed_source(artifact_dir)
-    shared_protocol = _protocol(config)
+    shared_protocol = _protocol(config, panel_id=manifest["panel_id"])
     arm_config = _arm_config(config)
     return {
         **source,
         "arm": arm,
         "seed": seed,
-        "mode": "smoke" if smoke else "pilot",
+        "mode": (
+            "smoke"
+            if smoke
+            else "formal"
+            if suite in {"camera_qualification", "camera_scaleup"}
+            else "pilot"
+        ),
         "config": config,
         "shared_protocol": shared_protocol,
         "shared_protocol_sha256": canonical_sha256(
@@ -342,7 +433,9 @@ def build_launch_spec(
         "arm_config": arm_config,
         "arm_config_sha256": canonical_sha256(_json_safe(arm_config)),
         "resolved_config_sha256": canonical_sha256(_json_safe(config)),
-        "panel_manifest_sha256": file_sha256(MANIFEST_PATH),
+        "panel_id": manifest["panel_id"],
+        "manifest_path": str(manifest_path),
+        "panel_manifest_sha256": file_sha256(manifest_path),
         "panel_fingerprint_sha256": readiness["panel"][
             "panel_fingerprint_sha256"
         ],
@@ -357,6 +450,10 @@ def build_launch_spec(
             group=(
                 CAMERA_CAUSAL_WANDB_GROUP
                 if suite == "camera_causal"
+                else CAMERA_QUALIFICATION_WANDB_GROUP
+                if suite == "camera_qualification"
+                else CAMERA_SCALEUP_WANDB_GROUP
+                if suite == "camera_scaleup"
                 else MECHANISM_WANDB_GROUP
                 if arm in MECHANISM_ARMS
                 else None
@@ -365,17 +462,23 @@ def build_launch_spec(
             tags=(
                 [
                     "bip3d",
-                    "scannet6",
+                    manifest["panel_id"],
                     (
                         "camera-geometry-causal"
                         if suite == "camera_causal"
+                        else "camera-mechanism-qualification"
+                        if suite == "camera_qualification"
+                        else "camera-scaleup"
+                        if suite == "camera_scaleup"
                         else "mechanism-screen"
                     ),
                     "fp32",
                     arm,
                     f"seed-{seed}",
                 ]
-                if arm in MECHANISM_ARMS or suite == "camera_causal"
+                if arm in MECHANISM_ARMS
+                or suite
+                in {"camera_causal", "camera_qualification", "camera_scaleup"}
                 else None
             ),
         ),
@@ -441,10 +544,118 @@ def _camera_diagnostics(model: torch.nn.Module) -> list[dict[str, Any]]:
                 diagnostics["rays"],
                 module.ray_axes.to(diagnostics["rays"]),
             ).abs()
-            row["ray_phase_mean_abs"] = float(phase.float().mean())
-            row["ray_phase_max_abs"] = float(phase.float().max())
+            phase = phase.float().flatten()
+            row.update(
+                {
+                    "ray_phase_mean_abs": float(phase.mean()),
+                    "ray_phase_p50_abs": float(torch.quantile(phase, 0.50)),
+                    "ray_phase_p95_abs": float(torch.quantile(phase, 0.95)),
+                    "ray_phase_p99_abs": float(torch.quantile(phase, 0.99)),
+                    "ray_phase_max_abs": float(phase.max()),
+                }
+            )
+        update_norm = row.get("update_norm")
+        summary_norm = row.get("summary_norm")
+        if update_norm is not None and summary_norm:
+            row["effective_residual_ratio"] = (
+                abs(row["gate"]) * update_norm / summary_norm
+            )
         rows.append(row)
     return rows
+
+
+def _camera_attention_snapshots(
+    model: torch.nn.Module,
+) -> dict[str, Tensor]:
+    snapshots = {}
+    for module_name, module in model.named_modules():
+        if not isinstance(module, CameraFlagRoPEFusion):
+            continue
+        probabilities = (module.last_diagnostics or {}).get(
+            "attention_probabilities"
+        )
+        if probabilities is not None:
+            snapshots[module_name] = probabilities.detach().float().cpu()
+    return snapshots
+
+
+def _attention_comparison(
+    reference: list[dict[str, Tensor]],
+    target: list[dict[str, Tensor]],
+) -> dict[str, Any]:
+    if len(reference) != len(target):
+        raise RuntimeError("geometry evaluations produced different batches")
+    totals: dict[str, dict[str, float]] = {}
+    for reference_batch, target_batch in zip(reference, target, strict=True):
+        if reference_batch.keys() != target_batch.keys():
+            raise RuntimeError(
+                "geometry evaluations produced different layers"
+            )
+        for module_name in reference_batch:
+            first = reference_batch[module_name]
+            second = target_batch[module_name]
+            if first.shape != second.shape:
+                raise RuntimeError("geometry attention shapes do not match")
+            eps = torch.finfo(first.dtype).tiny
+            first = first.clamp_min(eps)
+            second = second.clamp_min(eps)
+            symmetric_kl = 0.5 * (
+                (first * (first.log() - second.log())).sum(dim=-1)
+                + (second * (second.log() - first.log())).sum(dim=-1)
+            )
+            row = totals.setdefault(
+                module_name,
+                {
+                    "kl_sum": 0.0,
+                    "distribution_count": 0.0,
+                    "absolute_sum": 0.0,
+                    "element_count": 0.0,
+                    "top1_flips": 0.0,
+                },
+            )
+            row["kl_sum"] += float(symmetric_kl.sum())
+            row["distribution_count"] += symmetric_kl.numel()
+            row["absolute_sum"] += float((first - second).abs().sum())
+            row["element_count"] += first.numel()
+            row["top1_flips"] += float(
+                (first.argmax(dim=-1) != second.argmax(dim=-1)).sum()
+            )
+    by_module = {}
+    for module_name, row in totals.items():
+        by_module[module_name] = {
+            "symmetric_kl": row["kl_sum"] / row["distribution_count"],
+            "mean_absolute_probability_change": (
+                row["absolute_sum"] / row["element_count"]
+            ),
+            "top1_camera_flip_fraction": (
+                row["top1_flips"] / row["distribution_count"]
+            ),
+            "attention_distributions": int(row["distribution_count"]),
+        }
+    if not by_module:
+        return {"by_module": {}}
+    return {
+        "by_module": by_module,
+        "median_symmetric_kl": float(
+            np.median([row["symmetric_kl"] for row in by_module.values()])
+        ),
+        "median_mean_absolute_probability_change": float(
+            np.median(
+                [
+                    row["mean_absolute_probability_change"]
+                    for row in by_module.values()
+                ]
+            )
+        ),
+        "median_top1_camera_flip_fraction": float(
+            np.median(
+                [
+                    row["top1_camera_flip_fraction"]
+                    for row in by_module.values()
+                ]
+            )
+        ),
+    }
 
 
 def _enable_camera_diagnostics(model: torch.nn.Module) -> None:
@@ -485,7 +696,17 @@ class _PanelTrainer(SimpleTrainer):
         self.geometry_strengths = tuple(
             experiment_config.get("geometry_strengths", ())
         )
-        if self.geometry_strengths:
+        self.geometry_eval_steps = set(
+            experiment_config.get("geometry_eval_steps", self.eval_steps)
+        )
+        self.prediction_steps = set(
+            experiment_config.get("prediction_steps", ())
+        )
+        self.diagnostics_enabled = bool(self.geometry_strengths) or (
+            experiment_config.get("experiment_suite")
+            in {"camera_qualification", "camera_scaleup"}
+        )
+        if self.diagnostics_enabled:
             _enable_camera_diagnostics(kwargs["model"])
         clean_loader = condition_loaders["clean"]
         super().__init__(
@@ -505,13 +726,20 @@ class _PanelTrainer(SimpleTrainer):
             eval_part=("scannet",),
             prefix_parts=True,
         )
+        diagnostics = []
+        attention_snapshots = []
         for batch in self.condition_loaders[name]:
             model_outputs = self.model(batch)
             metric.update(batch, model_outputs)
+            if self.diagnostics_enabled:
+                diagnostics.extend(_camera_diagnostics(self.model))
+                attention_snapshots.append(
+                    _camera_attention_snapshots(self.model)
+                )
         raw_results = list(metric.results)
         values = metric.compute(accelerator=self.accelerator)
         metric.reset()
-        return values, raw_results
+        return values, raw_results, diagnostics, attention_snapshots
 
     @torch.no_grad()
     def eval(self):
@@ -533,23 +761,38 @@ class _PanelTrainer(SimpleTrainer):
         }
         clean_results = None
         clean_cache = None
+        clean_diagnostics = []
         evaluation_seed = self.seed * 100_000 + int(step)
-        if self.experiment_arm == "camera_ray" and self.geometry_strengths:
+        save_predictions = step in self.prediction_steps
+        geometry_active = (
+            "ray" in self.experiment_arm
+            and bool(self.geometry_strengths)
+            and step in self.geometry_eval_steps
+        )
+        attention_by_strength = {}
+        results_by_strength = {}
+        if geometry_active:
             for strength in self.geometry_strengths:
                 with _isolated_evaluation_rng(evaluation_seed):
                     with temporary_camera_geometry_strength(
                         self.model, strength
                     ):
-                        values, raw_results = self._evaluate_condition("clean")
+                        values, raw_results, diagnostics, snapshots = (
+                            self._evaluate_condition("clean")
+                        )
                 intervention = {
                     "metrics": _json_safe(values),
-                    "predictions": _json_safe(raw_results),
+                    "camera_diagnostics": diagnostics,
                 }
+                if save_predictions:
+                    intervention["predictions"] = _json_safe(raw_results)
                 evaluation["geometry_interventions"][str(strength)] = (
                     intervention
                 )
+                attention_by_strength[float(strength)] = snapshots
+                results_by_strength[float(strength)] = raw_results
                 if strength == 1.0:
-                    clean_cache = (values, raw_results)
+                    clean_cache = (values, raw_results, diagnostics, snapshots)
                 self.accelerator.log(
                     {
                         f"intervention/strength_{strength}/{key}": value
@@ -559,19 +802,34 @@ class _PanelTrainer(SimpleTrainer):
                     },
                     step=step,
                 )
+            if 0.0 in attention_by_strength and 1.0 in attention_by_strength:
+                evaluation["geometry_attention_comparison"] = (
+                    _attention_comparison(
+                        attention_by_strength[0.0], attention_by_strength[1.0]
+                    )
+                )
+                if save_predictions:
+                    evaluation["geometry_prediction_stability"] = (
+                        pilot_metrics.prediction_stability(
+                            results_by_strength[0.0], results_by_strength[1.0]
+                        )
+                    )
         for name in condition_names:
             if name == "clean" and clean_cache is not None:
-                values, raw_results = clean_cache
+                values, raw_results, diagnostics, _ = clean_cache
             else:
                 with _isolated_evaluation_rng(evaluation_seed):
-                    values, raw_results = self._evaluate_condition(name)
+                    values, raw_results, diagnostics, _ = (
+                        self._evaluate_condition(name)
+                    )
             if values is None:
                 continue
             condition = {"metrics": _json_safe(values)}
-            if self.geometry_strengths:
+            if save_predictions:
                 condition["predictions"] = _json_safe(raw_results)
             if name == "clean":
                 clean_results = raw_results
+                clean_diagnostics = diagnostics
             else:
                 if clean_results is None:
                     raise RuntimeError("clean evaluation must precede noise")
@@ -593,8 +851,8 @@ class _PanelTrainer(SimpleTrainer):
                 }
             )
             self.accelerator.log(logged, step=step)
-        if self.geometry_strengths:
-            evaluation["camera_diagnostics"] = _camera_diagnostics(self.model)
+        if self.diagnostics_enabled:
+            evaluation["camera_diagnostics"] = clean_diagnostics
             diagnostic_log = {}
             for layer_index, row in enumerate(
                 evaluation["camera_diagnostics"]
@@ -605,7 +863,11 @@ class _PanelTrainer(SimpleTrainer):
                     "update_norm",
                     "summary_norm",
                     "ray_phase_mean_abs",
+                    "ray_phase_p50_abs",
+                    "ray_phase_p95_abs",
+                    "ray_phase_p99_abs",
                     "ray_phase_max_abs",
+                    "effective_residual_ratio",
                     "valid_camera_count_mean",
                     "valid_camera_count_max",
                     "multi_camera_query_fraction",
@@ -722,7 +984,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
     with ExitStack() as cleanup:
         if accelerator.num_processes != 1:
             raise RuntimeError(
-                "the ScanNet6 pilot supports exactly one process"
+                "BIP3D subset experiments support exactly one process"
             )
         try:
             wandb_spec = spec.get("wandb", {})
@@ -815,6 +1077,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             "shared_protocol_sha256": spec["shared_protocol_sha256"],
             "arm_config_sha256": spec["arm_config_sha256"],
             "resolved_config_sha256": spec["resolved_config_sha256"],
+            "panel_id": spec["panel_id"],
             "panel_manifest_sha256": spec["panel_manifest_sha256"],
             "panel_fingerprint_sha256": spec["panel_fingerprint_sha256"],
             "detector_checkpoint_sha256": spec["detector_checkpoint_sha256"],
@@ -826,6 +1089,24 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             "train_dataloader_seed": spec["seed"],
             "camera_parameter_digest": camera_parameter_digest,
         }
+        hooks = [
+            StatsMonitorConfig(step_log_freq=config["step_log_freq"]),
+            LossTrackerConfig(
+                step_log_freq=config["step_log_freq"], log_total_loss=True
+            ),
+        ]
+        if config.get("experiment_suite") in {
+            "camera_qualification",
+            "camera_scaleup",
+        }:
+            hooks.append(
+                SaveModelConfig(
+                    save_root=environment["WORKSPACE_CHECKPOINT_DIR"],
+                    save_epoch_freq=None,
+                    save_step_freq=config["max_step"],
+                    save_when_loop_end=True,
+                )
+            )
         trainer = _PanelTrainer(
             experiment_config=config,
             condition_loaders=condition_loaders,
@@ -839,12 +1120,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             grad_clip_mode="norm",
             grad_max_norm=10,
             batch_processor=MyBatchProcessor(need_backward=True),
-            hooks=[
-                StatsMonitorConfig(step_log_freq=config["step_log_freq"]),
-                LossTrackerConfig(
-                    step_log_freq=config["step_log_freq"], log_total_loss=True
-                ),
-            ],
+            hooks=hooks,
             max_step=config["max_step"],
             step_eval_freq=_step_eval_frequency(
                 config["eval_steps"], config["max_step"]
@@ -896,7 +1172,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
                 resolved_config_path,
                 load_report_path,
                 result_artifact_path,
-                MANIFEST_PATH,
+                Path(spec["manifest_path"]),
             ],
         )
         tracking_state["succeeded"] = True
@@ -910,9 +1186,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument(
         "--suite",
-        choices=("mechanism", "camera_causal", "pilot"),
+        choices=(
+            "mechanism",
+            "camera_causal",
+            "camera_qualification",
+            "camera_scaleup",
+            "pilot",
+        ),
         default="mechanism",
     )
+    parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     args = parser.parse_args(argv)
     environment = _configure_runtime(os.environ)
     spec = build_launch_spec(
@@ -921,6 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
         smoke=args.smoke,
         environment=environment,
         suite=args.suite,
+        manifest_path=args.manifest,
     )
     if args.check_only:
         print(json.dumps(_json_safe(spec), sort_keys=True))

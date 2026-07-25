@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""Fail-fast validation for the managed BIP3D ScanNet6 pilot."""
+"""Fail-fast validation for managed BIP3D ScanNet subset runs."""
 
 from __future__ import annotations
 import argparse
@@ -38,6 +38,7 @@ def preflight(
     environment: Mapping[str, str] | None = None,
     *,
     require_runtime_paths: bool = True,
+    manifest_path: Path = MANIFEST_PATH,
 ) -> dict[str, Any]:
     """Return structured readiness evidence without creating a W&B run."""
 
@@ -66,6 +67,7 @@ def preflight(
             "WORKSPACE_ARTIFACT_DIR",
             "WORKSPACE_LOG_DIR",
             "WORKSPACE_METRICS_DIR",
+            "WORKSPACE_CHECKPOINT_DIR",
             "WANDB_DIR",
             "TORCH_HOME",
         ):
@@ -93,11 +95,12 @@ def preflight(
     panel = None
     if dataset_root is not None:
         try:
-            panel = validate_panel(_load_manifest(MANIFEST_PATH), dataset_root)
+            manifest = _load_manifest(manifest_path.resolve())
+            panel = validate_panel(manifest, dataset_root)
         except Exception as error:
             checks.append(
                 {
-                    "name": "dataset:scannet6-panel",
+                    "name": f"dataset:{manifest_path.stem}",
                     "path": str(dataset_root),
                     "status": "invalid",
                     "reason": str(error),
@@ -106,7 +109,7 @@ def preflight(
         else:
             checks.append(
                 {
-                    "name": "dataset:scannet6-panel",
+                    "name": f"dataset:{manifest_path.stem}",
                     "path": str(dataset_root),
                     "status": "ok",
                 }
@@ -124,8 +127,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--no-runtime-paths", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     args = parser.parse_args()
-    result = preflight(require_runtime_paths=not args.no_runtime_paths)
+    result = preflight(
+        require_runtime_paths=not args.no_runtime_paths,
+        manifest_path=args.manifest,
+    )
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

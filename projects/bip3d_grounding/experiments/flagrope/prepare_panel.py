@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""Prepare exactly the six ScanNet scenes used by the FlagRoPE pilot."""
+"""Prepare a manifest-pinned ScanNet subset for FlagRoPE experiments."""
 
 from __future__ import annotations
 import argparse
@@ -23,13 +23,14 @@ import importlib.util
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
-__all__ = ["prepare_panel", "validate_panel"]
+__all__ = ["MANIFEST_PATH", "prepare_panel", "validate_panel"]
 
 MANIFEST_PATH = Path(__file__).parent / "manifests" / "scannet_panel_v1.json"
 
@@ -46,17 +47,48 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != 1:
         raise RuntimeError("unsupported ScanNet panel manifest schema")
-    scene_ids = [scene["scene_id"] for scene in manifest["scenes"]]
-    if len(scene_ids) != 6 or len(set(scene_ids)) != 6:
-        raise RuntimeError(
-            "ScanNet panel manifest must contain six unique scenes"
-        )
+    panel_id = manifest.get("panel_id", "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", panel_id):
+        raise RuntimeError("invalid ScanNet subset panel_id")
+    scenes = manifest.get("scenes", [])
+    scene_ids = [scene["scene_id"] for scene in scenes]
+    if not scene_ids or len(set(scene_ids)) != len(scene_ids):
+        raise RuntimeError("ScanNet subset must contain unique scenes")
+    annotations = manifest.get("annotations", {})
+    if set(annotations) != {"train", "val"}:
+        raise RuntimeError("ScanNet subset requires train and val annotations")
+    observed_counts = {split: 0 for split in annotations}
+    observed_spaces: dict[str, set[str]] = {
+        split: set() for split in annotations
+    }
     for scene in manifest["scenes"]:
+        scene_id = scene.get("scene_id", "")
+        if not re.fullmatch(r"scene\d{4}_\d{2}", scene_id):
+            raise RuntimeError(f"invalid ScanNet scene id: {scene_id!r}")
+        split = scene.get("split")
+        if split not in annotations:
+            raise RuntimeError(f"invalid split for {scene_id}: {split!r}")
+        observed_counts[split] += 1
+        space_id = scene_id.rsplit("_", 1)[0]
+        if space_id in observed_spaces[split]:
+            raise RuntimeError(
+                f"duplicate ScanNet space in {split}: {space_id}"
+            )
+        observed_spaces[split].add(space_id)
+        if not isinstance(scene.get("sens_bytes"), int) or scene[
+            "sens_bytes"
+        ] <= 0:
+            raise RuntimeError(f"invalid .sens size for {scene_id}")
         digest = scene.get("sens_sha256", "")
         if len(digest) != 64 or any(
             character not in "0123456789abcdef" for character in digest
         ):
             raise RuntimeError(f"invalid .sens sha256 for {scene['scene_id']}")
+    expected_counts = manifest.get("expected_counts")
+    if expected_counts is not None and expected_counts != observed_counts:
+        raise RuntimeError(
+            "ScanNet subset split counts do not match expected_counts"
+        )
     return manifest
 
 
@@ -150,7 +182,7 @@ def _download_missing_scenes(
 
 def _load_converter(converter_path: Path):
     spec = importlib.util.spec_from_file_location(
-        "embodiedscan_scannet6_converter", converter_path
+        "embodiedscan_scannet_subset_converter", converter_path
     )
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load converter: {converter_path}")
@@ -210,7 +242,7 @@ def _filter_annotations(
         missing = sorted(set(expected_ids) - set(records_by_id))
         if missing:
             raise RuntimeError(
-                f"{split} annotations are missing panel scenes: {missing}"
+                f"{split} annotations are missing subset scenes: {missing}"
             )
         filtered = {
             "metainfo": source["metainfo"],
@@ -262,7 +294,7 @@ def validate_panel(
         ]
         if observed_ids != expected_ids:
             raise RuntimeError(
-                f"invalid {split} panel annotation IDs: {observed_ids}"
+                f"invalid {split} subset annotation IDs: {observed_ids}"
             )
         records_by_sample.update(
             {record["sample_idx"]: record for record in payload["data_list"]}
@@ -420,9 +452,12 @@ def prepare_panel(
     report = validate_panel(manifest, dataset_root)
     report["annotations"] = annotation_reports
     report["manifest_sha256"] = _sha256(manifest_path.resolve())
-    resolved_path = (
-        dataset_root / "embodiedscan" / "scannet6_panel_manifest.json"
+    resolved_relative = manifest.get(
+        "resolved_output",
+        f"embodiedscan/{manifest['panel_id']}_resolved_manifest.json",
     )
+    resolved_path = dataset_root / resolved_relative
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
     resolved_path.write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -435,15 +470,17 @@ def main() -> int:
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     args = parser.parse_args()
-    manifest = _load_manifest(MANIFEST_PATH)
+    manifest_path = args.manifest.resolve()
+    manifest = _load_manifest(manifest_path)
     dataset_root = _require_environment_path(
         "EMBODIEDSCAN_ROOT", dict(os.environ)
     )
     result = (
         validate_panel(manifest, dataset_root)
         if args.check_only
-        else prepare_panel(download=args.download)
+        else prepare_panel(download=args.download, manifest_path=manifest_path)
     )
     if args.json:
         print(json.dumps(result, sort_keys=True))

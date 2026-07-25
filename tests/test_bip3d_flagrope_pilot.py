@@ -34,6 +34,7 @@ from projects.bip3d_grounding.experiments.flagrope import (
     metrics,
     prepare_panel,
     run_pilot,
+    select_scale_subset,
 )
 from projects.bip3d_grounding.experiments.flagrope._tracking import (
     WANDB_GROUP,
@@ -43,8 +44,11 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
 from projects.bip3d_grounding.experiments.flagrope.configs import (
     baseline_panel,
     camera_off,
+    camera_off_scale,
     camera_plain,
+    camera_plain_gate05,
     camera_ray,
+    camera_ray_gate05_lowfreq,
     common,
     mechanism_baseline,
     proposal_all_layers,
@@ -257,6 +261,23 @@ def test_arm_configs_replace_only_requested_decoder_components():
         == ray_flagrope["num_point_heads"]
         == 0
     )
+    scale_plain = camera_plain_gate05.config["decoder_overrides"][
+        "deformable_model"
+    ]["flagrope"]
+    scale_ray = camera_ray_gate05_lowfreq.config["decoder_overrides"][
+        "deformable_model"
+    ]["flagrope"]
+    assert scale_plain["gate_trainable"] is False
+    assert torch.tanh(torch.tensor(scale_plain["gate_init"])).item() == (
+        pytest.approx(0.05)
+    )
+    assert scale_ray["gate_init"] == scale_plain["gate_init"]
+    assert scale_ray["scene_scale"] == 10.0
+    assert scale_ray["min_wavelength"] == 2.0
+    assert scale_ray["max_wavelength"] == 20.0
+    assert camera_off_scale.config["decoder_overrides"]["deformable_model"][
+        "flagrope"
+    ]["gate_init"] == 0.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -449,6 +470,66 @@ def test_panel_filtering_preserves_manifest_order_and_builds_smoke(tmp_path):
         assert [item["sample_idx"] for item in smoke["data_list"]] == [
             expected_ids[0]
         ]
+
+
+def test_manifest_loader_accepts_arbitrary_counts_and_rejects_same_space(
+    tmp_path,
+):
+    manifest = _panel_fixture(tmp_path)
+    manifest["expected_counts"] = {"train": 4, "val": 2}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert len(prepare_panel._load_manifest(path)["scenes"]) == 6
+
+    manifest["scenes"][1]["scene_id"] = "scene0000_01"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="duplicate ScanNet space"):
+        prepare_panel._load_manifest(path)
+
+
+def test_scale_selection_is_deterministic_nested_and_space_unique():
+    def records(scene_ids):
+        return [
+            {
+                "sample_idx": f"scannet/{scene_id}",
+                "images": [{}] * (12 + index),
+                "instances": [{}] * (4 + index % 20),
+            }
+            for index, scene_id in enumerate(scene_ids)
+        ]
+
+    train_ids = list(select_scale_subset.PANEL_SCENES[:4]) + [
+        f"scene{1000 + index:04d}_00" for index in range(50)
+    ]
+    val_ids = list(select_scale_subset.PANEL_SCENES[4:]) + [
+        f"scene{2000 + index:04d}_00" for index in range(15)
+    ]
+
+    first = select_scale_subset.select_records(
+        records(train_ids), records(val_ids)
+    )
+    second = select_scale_subset.select_records(
+        records(train_ids), records(val_ids)
+    )
+
+    assert [row["sample_idx"] for row in first["train"]] == [
+        row["sample_idx"] for row in second["train"]
+    ]
+    assert len(first["train"]) == 48
+    assert len(first["val"]) == 12
+    selected = {
+        row["sample_idx"].split("/")[-1]
+        for rows in first.values()
+        for row in rows
+    }
+    assert set(select_scale_subset.PANEL_SCENES) <= selected
+    for rows in first.values():
+        spaces = [
+            row["sample_idx"].split("/")[-1].rsplit("_", 1)[0]
+            for row in rows
+        ]
+        assert len(spaces) == len(set(spaces))
 
 
 def test_panel_validation_rejects_extra_records_and_same_size_sens_drift(
@@ -682,6 +763,21 @@ def test_camera_diagnostics_enable_parent_and_nested_fusion():
     assert diagnostics["valid_camera_count_mean"] == 1.5
     assert diagnostics["valid_camera_count_max"] == 2
     assert diagnostics["multi_camera_query_fraction"] == 0.5
+
+
+def test_attention_comparison_reports_geometry_changes():
+    reference = [
+        {"layer": torch.tensor([[[[[0.5, 0.5]]]]], dtype=torch.float32)}
+    ]
+    identical = run_pilot._attention_comparison(reference, reference)
+    changed = run_pilot._attention_comparison(
+        reference,
+        [{"layer": torch.tensor([[[[[0.9, 0.1]]]]])}],
+    )
+
+    assert identical["median_symmetric_kl"] == 0.0
+    assert changed["median_symmetric_kl"] > 0.0
+    assert changed["median_top1_camera_flip_fraction"] == 0.0
 
 
 def test_required_wandb_initialization_failure_is_explicit(tmp_path):
@@ -1095,6 +1191,68 @@ def test_camera_causal_aggregation_applies_dual_metric_gate(monkeypatch):
         "matched_abs_score_change": 0.0,
     }
     assert report["promotion"]["passed"] is True
+
+
+def test_camera_qualification_applies_mechanism_thresholds(monkeypatch):
+    shared = {
+        "experiment_suite": "camera_qualification",
+        "seed": 0,
+        "shared_protocol_sha256": "protocol",
+        "panel_manifest_sha256": "manifest",
+        "panel_fingerprint_sha256": "panel",
+        "detector_checkpoint_sha256": "detector",
+        "bert_checkpoint_sha256": "bert",
+        "anchor_file_sha256": "anchor",
+        "source_commit": "commit",
+        "rng_protocol_version": "rng",
+        "camera_parameter_digest": "matched",
+    }
+    plain = {
+        **shared,
+        "arm": "camera_plain_gate05",
+        "conditions": {
+            "clean": {"headline": {"ap25": 0.70, "ap50": 0.60}}
+        },
+    }
+    ray = {
+        **shared,
+        "arm": "camera_ray_gate05_lowfreq",
+        "conditions": {
+            "clean": {"headline": {"ap25": 0.71, "ap50": 0.60}}
+        },
+        "evaluation_history": [
+            {
+                "geometry_attention_comparison": {
+                    "median_symmetric_kl": 0.002,
+                    "by_module": {},
+                },
+                "geometry_prediction_stability": {
+                    "matched_abs_score_change": 0.001,
+                    "matched_center_drift_m": 0.001,
+                },
+                "geometry_interventions": {
+                    "1.0": {
+                        "camera_diagnostics": [
+                            {
+                                "effective_residual_ratio": 0.02,
+                                "ray_phase_p99_abs": 3.0,
+                                "ray_phase_max_abs": 5.0,
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    runs = {"plain": plain, "ray": ray}
+    monkeypatch.setattr(metrics, "_load_result", lambda path: runs[path.name])
+
+    report = metrics.aggregate_camera_qualification_runs(
+        [Path("plain"), Path("ray")]
+    )
+
+    assert report["passed"] is True
+    assert report["median_effective_residual_ratio"] == pytest.approx(0.02)
 
 
 def test_mechanism_aggregation_requires_ray_to_beat_plain(tmp_path):

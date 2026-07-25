@@ -43,6 +43,7 @@ __all__ = [
     "add_condition_summaries",
     "aggregate_mechanism_runs",
     "aggregate_camera_causal_runs",
+    "aggregate_camera_qualification_runs",
     "aggregate_runs",
     "prediction_stability",
     "localization_error_analysis",
@@ -195,6 +196,123 @@ MECHANISM_ARMS = (
     "camera_ray",
 )
 CAMERA_CAUSAL_ARMS = ("camera_off", "camera_plain", "camera_ray")
+CAMERA_QUALIFICATION_ARMS = (
+    "camera_plain_gate05",
+    "camera_ray_gate05_lowfreq",
+)
+
+
+def aggregate_camera_qualification_runs(
+    run_paths: Sequence[Path],
+) -> dict[str, Any]:
+    """Apply the predeclared mechanism gate before ScanNet60 download."""
+
+    runs = [_load_result(path.resolve()) for path in run_paths]
+    if len(runs) != 2:
+        raise ValueError("camera qualification requires exactly two runs")
+    by_arm = {run["arm"]: run for run in runs}
+    if set(by_arm) != set(CAMERA_QUALIFICATION_ARMS):
+        raise ValueError("camera qualification arms are incomplete")
+    if {run.get("experiment_suite") for run in runs} != {
+        "camera_qualification"
+    }:
+        raise ValueError("camera qualification suite results are required")
+    if {int(run["seed"]) for run in runs} != {0}:
+        raise ValueError("camera qualification requires seed 0")
+    shared_fields = (
+        "shared_protocol_sha256",
+        "panel_manifest_sha256",
+        "panel_fingerprint_sha256",
+        "detector_checkpoint_sha256",
+        "bert_checkpoint_sha256",
+        "anchor_file_sha256",
+        "source_commit",
+        "rng_protocol_version",
+    )
+    for field in shared_fields:
+        if len({run[field] for run in runs}) != 1:
+            raise ValueError(f"camera qualification runs disagree on {field}")
+    if len({run["camera_parameter_digest"] for run in runs}) != 1:
+        raise ValueError("camera qualification initialization is not matched")
+
+    plain = by_arm["camera_plain_gate05"]
+    ray = by_arm["camera_ray_gate05_lowfreq"]
+    final = ray["evaluation_history"][-1]
+    comparison = final["geometry_attention_comparison"]
+    stability = final["geometry_prediction_stability"]
+    diagnostics = final["geometry_interventions"]["1.0"][
+        "camera_diagnostics"
+    ]
+    residuals = [
+        row["effective_residual_ratio"]
+        for row in diagnostics
+        if "effective_residual_ratio" in row
+    ]
+    phase_p99 = [
+        row["ray_phase_p99_abs"]
+        for row in diagnostics
+        if "ray_phase_p99_abs" in row
+    ]
+    phase_max = [
+        row["ray_phase_max_abs"]
+        for row in diagnostics
+        if "ray_phase_max_abs" in row
+    ]
+    if not residuals or not phase_p99 or not phase_max:
+        raise ValueError("camera qualification diagnostics are incomplete")
+    plain_headline = plain["conditions"]["clean"]["headline"]
+    ray_headline = ray["conditions"]["clean"]["headline"]
+    score_change = stability.get("matched_abs_score_change")
+    center_drift = stability.get("matched_center_drift_m")
+    checks = {
+        "effective_residual_ratio_at_least_0_01": (
+            float(np.median(residuals)) >= 0.01
+        ),
+        "phase_p99_at_most_pi": max(phase_p99) <= np.pi,
+        "phase_max_at_most_2pi": max(phase_max) <= 2 * np.pi,
+        "attention_symmetric_kl_at_least_1e_3": (
+            comparison["median_symmetric_kl"] >= 1e-3
+        ),
+        "prediction_change_is_material": (
+            (score_change is not None and score_change >= 1e-4)
+            or (center_drift is not None and center_drift >= 1e-4)
+        ),
+        "ray_minus_plain_ap25_at_least_minus_0_05": (
+            ray_headline["ap25"] - plain_headline["ap25"] >= -0.05
+        ),
+        "ray_minus_plain_ap50_at_least_minus_0_05": (
+            ray_headline["ap50"] - plain_headline["ap50"] >= -0.05
+        ),
+    }
+    rows = [
+        {
+            "arm": arm,
+            "clean_ap25": by_arm[arm]["conditions"]["clean"]["headline"][
+                "ap25"
+            ],
+            "clean_ap50": by_arm[arm]["conditions"]["clean"]["headline"][
+                "ap50"
+            ],
+        }
+        for arm in CAMERA_QUALIFICATION_ARMS
+    ]
+    return {
+        **{field: runs[0][field] for field in shared_fields},
+        "rows": rows,
+        "median_effective_residual_ratio": float(np.median(residuals)),
+        "max_phase_p99_abs": max(phase_p99),
+        "max_phase_abs": max(phase_max),
+        "geometry_attention_comparison": comparison,
+        "geometry_prediction_stability": stability,
+        "ray_minus_plain_ap25": (
+            ray_headline["ap25"] - plain_headline["ap25"]
+        ),
+        "ray_minus_plain_ap50": (
+            ray_headline["ap50"] - plain_headline["ap50"]
+        ),
+        "checks": checks,
+        "passed": all(checks.values()),
+    }
 
 
 def _tensorize_predictions(results: Sequence[dict[str, Any]]):
@@ -754,7 +872,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=("pilot", "mechanism", "camera-causal"),
+        choices=(
+            "pilot",
+            "mechanism",
+            "camera-causal",
+            "camera-qualification",
+        ),
         default="pilot",
     )
     parser.add_argument("--run", action="append", type=Path, required=True)
@@ -774,6 +897,8 @@ def main() -> int:
         report = aggregate_mechanism_runs(args.run)
     elif args.mode == "camera-causal":
         report = aggregate_camera_causal_runs(args.run)
+    elif args.mode == "camera-qualification":
+        report = aggregate_camera_qualification_runs(args.run)
     else:
         report = aggregate_runs(args.run)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -785,6 +910,7 @@ def main() -> int:
     csv_name = {
         "mechanism": "mechanism.csv",
         "camera-causal": "camera_causal.csv",
+        "camera-qualification": "camera_qualification.csv",
         "pilot": "paired.csv",
     }[args.mode]
     with (args.output_dir / csv_name).open(
