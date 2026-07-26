@@ -13,6 +13,7 @@ import os
 import pickle
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -134,6 +135,8 @@ def _select_split(
     included_counts = Counter(bin_key(record) for record in included)
     for key in sorted(grouped):
         need = max(0, quotas[key] - included_counts[key])
+        if need == 0:
+            continue
         for record in grouped[key]:
             if _scene_id(record) in selected_ids:
                 continue
@@ -191,9 +194,21 @@ def _load_annotation(path: Path) -> dict[str, Any]:
 
 
 def _download_scene(
-    downloader: Path, scannet_root: Path, scene_id: str
+    downloader: Path,
+    scannet_root: Path,
+    scene_id: str,
+    *,
+    max_attempts: int = 8,
+    initial_backoff_seconds: float = 15.0,
+    maximum_backoff_seconds: float = 120.0,
+    attempt_timeout_seconds: float = 300.0,
 ) -> None:
-    for attempt in range(1, 4):
+    scene_root = scannet_root / "scans" / scene_id
+    sens_path = scene_root / f"{scene_id}.sens"
+    for attempt in range(1, max_attempts + 1):
+        files_before = (
+            set(scene_root.iterdir()) if scene_root.exists() else set()
+        )
         try:
             subprocess.run(
                 [
@@ -210,10 +225,25 @@ def _download_scene(
                 input="\n\n",
                 text=True,
                 check=True,
+                timeout=attempt_timeout_seconds,
             )
-        except subprocess.CalledProcessError:
-            if attempt == 3:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if scene_root.exists():
+                for path in set(scene_root.iterdir()) - files_before:
+                    if path.is_file() and path != sens_path:
+                        path.unlink()
+            if attempt == max_attempts:
                 raise
+            delay = min(
+                initial_backoff_seconds * 2 ** (attempt - 1),
+                maximum_backoff_seconds,
+            )
+            print(
+                f"ScanNet download failed for {scene_id} "
+                f"(attempt {attempt}/{max_attempts}); retrying in {delay:g}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
         else:
             return
 

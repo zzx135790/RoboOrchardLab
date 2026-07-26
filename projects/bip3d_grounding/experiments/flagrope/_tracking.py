@@ -30,6 +30,9 @@ CAMERA_QUALIFICATION_WANDB_GROUP = "bip3d-scannet6-camera-mechanism-v2"
 CAMERA_SCALEUP_WANDB_GROUP = "bip3d-scannet60-camera-geometry-v1"
 TOKEN_GEOMETRY_WANDB_GROUP = "bip3d-scannet6-token-geometry-causal-v1"
 FACTORIAL_WANDB_GROUP = "bip3d-scannet6-camera-proposal-factorial-v1"
+CAMERA_PROPOSAL_SCALEUP_WANDB_GROUP = (
+    "bip3d-scannet60-camera-proposal-scaleup-v1"
+)
 WANDB_PROJECT = "tokenmap-flag-rope"
 
 __all__ = [
@@ -40,6 +43,7 @@ __all__ = [
     "CAMERA_SCALEUP_WANDB_GROUP",
     "TOKEN_GEOMETRY_WANDB_GROUP",
     "FACTORIAL_WANDB_GROUP",
+    "CAMERA_PROPOSAL_SCALEUP_WANDB_GROUP",
     "WANDB_PROJECT",
     "initialize_wandb",
     "wandb_identity",

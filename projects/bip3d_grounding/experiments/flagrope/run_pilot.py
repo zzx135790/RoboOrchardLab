@@ -52,6 +52,7 @@ from projects.bip3d_grounding.experiments.flagrope import (
 )
 from projects.bip3d_grounding.experiments.flagrope._tracking import (
     CAMERA_CAUSAL_WANDB_GROUP,
+    CAMERA_PROPOSAL_SCALEUP_WANDB_GROUP,
     CAMERA_QUALIFICATION_WANDB_GROUP,
     CAMERA_SCALEUP_WANDB_GROUP,
     FACTORIAL_WANDB_GROUP,
@@ -61,6 +62,7 @@ from projects.bip3d_grounding.experiments.flagrope._tracking import (
 )
 from projects.bip3d_grounding.experiments.flagrope.configs.factorial import (
     FACTORIAL_ARMS,
+    SCALEUP_CORE_ARMS,
     build_dataset as build_factorial_dataset,
     build_model as build_factorial_model,
     build_optimizer as build_factorial_optimizer,
@@ -164,6 +166,9 @@ SCALEUP_RNG_PROTOCOL_VERSION = (
 FACTORIAL_RNG_PROTOCOL_VERSION = (
     "camera-proposal-factorial-v1-independent-strengths-assignment-controls"
 )
+CAMERA_PROPOSAL_SCALEUP_RNG_PROTOCOL_VERSION = (
+    "camera-proposal-scaleup-v1-random-views-isolated-evaluation-controls"
+)
 
 
 def _factorial_intervention_conditions(
@@ -224,6 +229,44 @@ def _factorial_alignment_conditions(arm: str) -> tuple[dict[str, Any], ...]:
             "key": "ray_point_assignment_shuffle",
             "ray_seed": 1729,
             "point_seed": 3253,
+        },
+    )
+
+
+def _scaleup_intervention_conditions(
+    arm: str,
+) -> tuple[dict[str, float], ...]:
+    """Return final strength controls for the two scale-up ray arms."""
+
+    if arm == "camera_ray__proposal_off":
+        values = ((camera, 0.0, 0.0) for camera in (0.0, 1.0))
+    elif arm == "camera_ray__proposal_ray":
+        values = (
+            (camera, ray, 0.0) for camera in (0.0, 1.0) for ray in (0.0, 1.0)
+        )
+    else:
+        return ()
+    return tuple(
+        {
+            "camera_strength": camera,
+            "proposal_ray_strength": ray,
+            "proposal_point_strength": point,
+        }
+        for camera, ray, point in values
+    )
+
+
+def _scaleup_alignment_conditions(arm: str) -> tuple[dict[str, Any], ...]:
+    """Return proposal-ray assignment controls for the combined candidate."""
+
+    if arm != "camera_ray__proposal_ray":
+        return ()
+    return (
+        {"key": "identity", "ray_seed": None, "point_seed": None},
+        {
+            "key": "ray_assignment_shuffle",
+            "ray_seed": 1729,
+            "point_seed": None,
         },
     )
 
@@ -414,6 +457,7 @@ def build_launch_spec(
         "camera_causal",
         "camera_qualification",
         "camera_scaleup",
+        "camera_proposal_scaleup",
         "factorial",
         "pilot",
     }:
@@ -424,6 +468,12 @@ def build_launch_spec(
         raise ValueError("factorial suite requires a factorial arm")
     if suite == "factorial" and seed != 0:
         raise ValueError("factorial screen requires seed 0")
+    if suite == "camera_proposal_scaleup" and arm not in SCALEUP_CORE_ARMS:
+        raise ValueError(
+            "camera/proposal scale-up requires one of the four core arms"
+        )
+    if suite == "camera_proposal_scaleup" and seed != 0:
+        raise ValueError("camera/proposal scale-up requires seed 0")
     if suite == "camera_causal" and arm not in CAMERA_CAUSAL_ARMS:
         raise ValueError("camera causal suite requires a camera arm")
     if (
@@ -439,6 +489,11 @@ def build_launch_spec(
         raise ValueError("camera_off is reserved for the camera causal suite")
     manifest_path = manifest_path.resolve()
     manifest = _load_manifest(manifest_path)
+    if (
+        suite == "camera_proposal_scaleup"
+        and manifest["panel_id"] != "scannet60-v1"
+    ):
+        raise ValueError("camera/proposal scale-up requires scannet60-v1")
     readiness = preflight(
         environment,
         require_runtime_paths=True,
@@ -494,6 +549,22 @@ def build_launch_spec(
             factorial_interventions=_factorial_intervention_conditions(arm),
             factorial_alignment_controls=_factorial_alignment_conditions(arm),
         )
+    elif suite == "camera_proposal_scaleup":
+        config.update(
+            train_ann_file=manifest["annotations"]["train"]["output"],
+            val_ann_file=manifest["annotations"]["val"]["output"],
+            train_sample_mode="random",
+            max_step=2400,
+            eval_steps=(0, 1200, 2400),
+            geometry_strengths=(),
+            geometry_eval_steps=(2400,),
+            prediction_steps=(2400,),
+            rng_protocol_version=(
+                CAMERA_PROPOSAL_SCALEUP_RNG_PROTOCOL_VERSION
+            ),
+            factorial_interventions=_scaleup_intervention_conditions(arm),
+            factorial_alignment_controls=_scaleup_alignment_conditions(arm),
+        )
     if smoke:
         config.update(
             train_ann_file=manifest["annotations"]["train"]["smoke_output"],
@@ -523,7 +594,13 @@ def build_launch_spec(
             "smoke"
             if smoke
             else "formal"
-            if suite in {"camera_qualification", "camera_scaleup", "factorial"}
+            if suite
+            in {
+                "camera_qualification",
+                "camera_scaleup",
+                "factorial",
+                "camera_proposal_scaleup",
+            }
             else "pilot"
         ),
         "config": config,
@@ -557,6 +634,8 @@ def build_launch_spec(
                 if suite == "camera_scaleup"
                 else FACTORIAL_WANDB_GROUP
                 if suite == "factorial"
+                else CAMERA_PROPOSAL_SCALEUP_WANDB_GROUP
+                if suite == "camera_proposal_scaleup"
                 else MECHANISM_WANDB_GROUP
                 if arm in MECHANISM_ARMS
                 else None
@@ -575,6 +654,8 @@ def build_launch_spec(
                         if suite == "camera_scaleup"
                         else "camera-proposal-factorial"
                         if suite == "factorial"
+                        else "camera-proposal-scaleup"
+                        if suite == "camera_proposal_scaleup"
                         else "mechanism-screen"
                     ),
                     "fp32",
@@ -588,6 +669,7 @@ def build_launch_spec(
                     "camera_qualification",
                     "camera_scaleup",
                     "factorial",
+                    "camera_proposal_scaleup",
                 }
                 else None
             ),
@@ -917,7 +999,12 @@ class _PanelTrainer(SimpleTrainer):
         self.diagnostics_enabled = (
             bool(self.geometry_strengths)
             or experiment_suite
-            in {"camera_qualification", "camera_scaleup", "factorial"}
+            in {
+                "camera_qualification",
+                "camera_scaleup",
+                "factorial",
+                "camera_proposal_scaleup",
+            }
             or bool(self.factorial_interventions)
         )
         if self.diagnostics_enabled:
@@ -1532,6 +1619,7 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
             "camera_qualification",
             "camera_scaleup",
             "factorial",
+            "camera_proposal_scaleup",
         }:
             hooks.append(
                 SaveModelConfig(
@@ -1563,7 +1651,10 @@ def _run(spec: dict[str, Any], environment: Mapping[str, str]) -> None:
         )
         trainer.eval()
         trainer()
-        if config.get("experiment_suite") == "factorial":
+        if config.get("experiment_suite") in {
+            "factorial",
+            "camera_proposal_scaleup",
+        }:
             run_payload["final_checkpoint"] = _final_checkpoint_evidence(
                 Path(environment["WORKSPACE_CHECKPOINT_DIR"]),
                 artifact_dir=artifact_dir,
@@ -1643,6 +1734,7 @@ def main(argv: list[str] | None = None) -> int:
             "camera_causal",
             "camera_qualification",
             "camera_scaleup",
+            "camera_proposal_scaleup",
             "factorial",
             "pilot",
         ),

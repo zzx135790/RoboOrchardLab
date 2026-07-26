@@ -532,6 +532,108 @@ def test_scale_selection_is_deterministic_nested_and_space_unique():
         assert len(spaces) == len(set(spaces))
 
 
+def test_scale_selection_skips_a_stratum_filled_by_required_scenes(
+    monkeypatch,
+):
+    included = set(select_scale_subset.PANEL_SCENES[4:])
+    scene_ids = [*sorted(included)] + [
+        f"scene{3000 + index:04d}_00" for index in range(30)
+    ]
+    records = [
+        {
+            "sample_idx": f"scannet/{scene_id}",
+            "images": [{}] * (12 + index),
+            "instances": [{}] * (4 + index),
+        }
+        for index, scene_id in enumerate(scene_ids)
+    ]
+
+    def quotas(bin_counts, target):
+        output = {key: 0 for key in bin_counts}
+        keys = sorted(bin_counts)
+        output[keys[0]] = len(included)
+        remaining = target - len(included)
+        for key in keys[1:]:
+            take = min(bin_counts[key], remaining)
+            output[key] = take
+            remaining -= take
+        assert remaining == 0
+        return output
+
+    monkeypatch.setattr(
+        select_scale_subset, "_largest_remainder_counts", quotas
+    )
+
+    selected = select_scale_subset._select_split(
+        records,
+        split="val",
+        target=12,
+        include_ids=included,
+        seed=select_scale_subset.SELECTION_SEED,
+    )
+
+    assert len(selected) == 12
+    assert included <= {
+        select_scale_subset._scene_id(record) for record in selected
+    }
+
+
+def test_scale_download_retries_with_exponential_backoff(
+    tmp_path, monkeypatch
+):
+    attempts = []
+    sleeps = []
+
+    def run(*args, **kwargs):
+        attempts.append((args, kwargs))
+        if len(attempts) < 4:
+            raise select_scale_subset.subprocess.CalledProcessError(1, "scan")
+
+    monkeypatch.setattr(select_scale_subset.subprocess, "run", run)
+    monkeypatch.setattr(select_scale_subset.time, "sleep", sleeps.append)
+
+    select_scale_subset._download_scene(
+        tmp_path / "download-scannet.py",
+        tmp_path / "scannet",
+        "scene0000_00",
+        max_attempts=4,
+        initial_backoff_seconds=0.25,
+    )
+
+    assert len(attempts) == 4
+    assert sleeps == [0.25, 0.5, 1.0]
+
+
+def test_scale_download_retries_a_timed_out_transfer(tmp_path, monkeypatch):
+    attempts = []
+    sleeps = []
+    scene_root = tmp_path / "scannet" / "scans" / "scene0000_00"
+    scene_root.mkdir(parents=True)
+    partial = scene_root / "tmp-partial"
+
+    def run(*args, **kwargs):
+        attempts.append((args, kwargs))
+        if len(attempts) == 1:
+            partial.write_bytes(b"partial")
+            raise select_scale_subset.subprocess.TimeoutExpired("scan", 300)
+
+    monkeypatch.setattr(select_scale_subset.subprocess, "run", run)
+    monkeypatch.setattr(select_scale_subset.time, "sleep", sleeps.append)
+
+    select_scale_subset._download_scene(
+        tmp_path / "download-scannet.py",
+        tmp_path / "scannet",
+        "scene0000_00",
+        max_attempts=2,
+        initial_backoff_seconds=0.25,
+        attempt_timeout_seconds=300.0,
+    )
+
+    assert [call[1]["timeout"] for call in attempts] == [300.0, 300.0]
+    assert sleeps == [0.25]
+    assert not partial.exists()
+
+
 def test_panel_validation_rejects_extra_records_and_same_size_sens_drift(
     tmp_path,
 ):

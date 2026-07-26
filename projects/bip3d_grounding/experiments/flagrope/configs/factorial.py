@@ -29,6 +29,7 @@ from projects.bip3d_grounding.experiments.flagrope.configs.common import (
 
 __all__ = [
     "FACTORIAL_ARMS",
+    "SCALEUP_CORE_ARMS",
     "build_dataset",
     "build_model",
     "build_optimizer",
@@ -46,6 +47,14 @@ FACTORIAL_ARMS = frozenset(
     f"{camera}__{proposal}"
     for camera in _CAMERA_MODES
     for proposal in _PROPOSAL_MODES
+)
+SCALEUP_CORE_ARMS = frozenset(
+    {
+        "camera_off__proposal_off",
+        "camera_plain__proposal_off",
+        "camera_ray__proposal_off",
+        "camera_ray__proposal_ray",
+    }
 )
 
 
