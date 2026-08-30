@@ -1,0 +1,31 @@
+{
+  "schema_version": "1",
+  "contract_version": {"major": 1, "minor": 0, "patch": 0},
+  "contract_digest": "4977153b296b6a2c22d907071372e378c8d6c784bc5caee97659551625fd2f39",
+  "provider_id": "bip3d-local-flagrope",
+  "provider_adapter_id": "bip3d-local-provider",
+  "consumer_id": "robo-orchard-lab/bip3d",
+  "consumer_adapter_id": "bip3d-rope-contract-consumer",
+  "consumer_adapter_version": "1",
+  "profile_id": "no_layerwise",
+  "capability_digest": "bip3d-local-flagrope-provider-v1",
+  "fixture_digest": "b9ce1f3b2042612ff27b945c8d19271d2ad1023c2fea167f1e209d504fcef255",
+  "tensor_layout_summary": {
+    "owner": "bip3d",
+    "token_layout": "camera_or_proposal_native",
+    "attention_kernel": "consumer"
+  },
+  "validation_outcome": {
+    "status": "verified",
+    "scope": "contract-consumer-bracket-and-restore",
+    "legacy_selector": "legacy",
+    "contract_selector": "contract",
+    "compare_selector": "compare"
+  },
+  "status": "verified",
+  "metadata": {
+    "source": "robo-orchard-lab-bip3d-flagrope",
+    "rollback": "native-plugin-attention"
+  },
+  "digest": "8b8c745f02b44afde9c74c2a8ee5e5fa8da7ba2af3f05d8e6c978c0805153f2e"
+}
