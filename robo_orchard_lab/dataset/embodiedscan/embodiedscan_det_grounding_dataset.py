@@ -167,6 +167,9 @@ class EmbodiedScanDetGroundingDataset(Dataset):
             Defaults to ``False``.
         classes (Optional[List[str]]): List of class names.
             If ``None``, ``DEFAULT_CLASSES`` will be used.
+        split (Optional[str]): Explicit provider split identity for contract
+            and compare modes. When omitted, ``train`` or ``val`` is inferred
+            from ``ann_file``. Defaults to ``None``.
     """
 
     def __init__(
@@ -187,6 +190,7 @@ class EmbodiedScanDetGroundingDataset(Dataset):
         sep_token: str = "[SEP]",
         lazy_init: bool = False,
         classes: Optional[List[str]] = None,
+        split: Optional[str] = None,
     ):
         super().__init__()
         if transforms is None:
@@ -209,11 +213,42 @@ class EmbodiedScanDetGroundingDataset(Dataset):
         self.num_text = num_text
         self.tokens_positive_rebuild = tokens_positive_rebuild
         self.sep_token = sep_token
+        self.split = split
 
         if classes is None:
             self.classes = DEFAULT_CLASSES
         else:
             self.classes = classes
+
+        dataset_contract_mode = os.environ.get(
+            "WORKSPACE_DATASET_MODE", "legacy"
+        )
+        self.dataset_contract_adapter = None
+        if dataset_contract_mode != "legacy":
+            from robo_orchard_lab.dataset.embodiedscan._dataset_contract import (  # noqa: E501
+                EmbodiedScanContractAdapter,
+            )
+
+            if self.split is None:
+                annotation_name = os.path.basename(self.ann_file)
+                if "_train" in annotation_name:
+                    self.split = "train"
+                elif "_val" in annotation_name:
+                    self.split = "val"
+                else:
+                    raise ValueError(
+                        "contract mode requires an explicit EmbodiedScan split"
+                    )
+            if self.mode == "grounding" and not isinstance(self.vg_file, str):
+                raise ValueError(
+                    "contract grounding requires exactly one grounding file"
+                )
+            self.dataset_contract_adapter = EmbodiedScanContractAdapter(
+                ann_file=self.ann_file,
+                split=self.split,
+                task=self.mode,
+                vg_file=self.vg_file,
+            )
 
         self.initialized = False
         if not lazy_init:
@@ -232,6 +267,29 @@ class EmbodiedScanDetGroundingDataset(Dataset):
         return len(self.data_list)
 
     def load_data_list(self):
+        if self.dataset_contract_adapter is not None:
+            scene_ids = []
+            for scene_id in self.dataset_contract_adapter.list_scene_ids():
+                if self.part is not None:
+                    valid = any([x in scene_id for x in self.part])
+                    if not valid:
+                        continue
+                scene_ids.append(scene_id)
+                if (
+                    self.dataset_length is not None
+                    and len(scene_ids) >= self.dataset_length
+                ):
+                    break
+            return self.dataset_contract_adapter.load_data_list(
+                scene_ids,
+                classes=self.classes,
+                load_anns=self.load_anns,
+                remove_dontcare=self.remove_dontcare,
+                legacy_loader=self._load_legacy_data_list,
+            )
+        return self._load_legacy_data_list()
+
+    def _load_legacy_data_list(self):
         annotations = pickle.load(
             open(os.path.join(self.data_root, self.ann_file), "rb")
         )
@@ -367,10 +425,13 @@ class EmbodiedScanDetGroundingDataset(Dataset):
             self.scans[scan_id] = data
         self.scan_ids = list(self.scans.keys())
 
-        self.data_list = []
-        for vg_file in as_sequence(self.vg_file):
-            self.data_list.extend(
-                json.load(open(os.path.join(self.data_root, vg_file), "r"))
+        if self.dataset_contract_adapter is None:
+            self.data_list = self._load_legacy_grounding_rows()
+        else:
+            self.data_list = (
+                self.dataset_contract_adapter.load_grounding_rows(
+                    legacy_loader=self._load_legacy_grounding_rows
+                )
             )
 
         if self.dataset_length is not None:
@@ -392,6 +453,14 @@ class EmbodiedScanDetGroundingDataset(Dataset):
             self.scan_id_to_data_idx[scan_id] = []
         for i, d in enumerate(self.data_list):
             self.scan_id_to_data_idx[d["scan_id"]].append(i)
+
+    def _load_legacy_grounding_rows(self):
+        rows = []
+        for vg_file in as_sequence(self.vg_file):
+            rows.extend(
+                json.load(open(os.path.join(self.data_root, vg_file), "r"))
+            )
+        return rows
 
     @staticmethod
     def _is_view_dep(text):

@@ -517,6 +517,7 @@ def build_dataset(config, lazy_init=False):
         lazy_init=lazy_init or config.get("eval_only"),
         mode="detection" if det_flag else "grounding",
         vg_file=train_vg_file,
+        split="train",
     )
     if config["trainval"]:
         train_dataset = torch.utils.data.ConcatDataset(
@@ -530,6 +531,7 @@ def build_dataset(config, lazy_init=False):
                     lazy_init=lazy_init or config.get("eval_only"),
                     mode="detection" if det_flag else "grounding",
                     vg_file=val_vg_file,
+                    split="val",
                 ),
             ]
         )
@@ -542,6 +544,7 @@ def build_dataset(config, lazy_init=False):
         lazy_init=lazy_init,
         mode="detection" if det_flag else "grounding",
         vg_file=val_vg_file,
+        split="val",
     )
 
     if ("det" in config["mode"]) and ("grounding" in config["mode"]):
@@ -554,6 +557,7 @@ def build_dataset(config, lazy_init=False):
             lazy_init=lazy_init or config.get("eval_only"),
             mode="grounding",
             vg_file=train_vg_file,
+            split="train",
         )
         if config["trainval"]:
             train_dataset = torch.utils.data.ConcatDataset(
@@ -567,6 +571,7 @@ def build_dataset(config, lazy_init=False):
                         lazy_init=lazy_init or config.get("eval_only"),
                         mode="grounding",
                         vg_file=val_vg_file,
+                        split="val",
                     ),
                 ]
             )
