@@ -44,7 +44,9 @@ def test_contract_consumer_keeps_bip3d_kernel_ownership():
     class Session:
         def transform_inputs(self, request):
             assert request.query is query
-            return contract.TransformResult(query=query + 1, key=key, value=value, continuation=token)
+            return contract.TransformResult(
+                query=query + 1, key=key, value=value, continuation=token
+            )
 
         def restore_output(self, message, *, continuation):
             assert continuation is token

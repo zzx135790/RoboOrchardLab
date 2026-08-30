@@ -125,7 +125,9 @@ class RopeContractConsumer:
         """Seal a receipt for BIP3D's consumer boundary validation."""
 
         if CONTRACT_VERSION is None or CONTRACT_DIGEST is None:
-            raise RuntimeError("rope_contract is required for compatibility receipts") from _IMPORT_ERROR
+            raise RuntimeError(
+                "rope_contract is required for compatibility receipts"
+            ) from _IMPORT_ERROR
         return CompatibilityReceipt(
             contract_version=CONTRACT_VERSION,
             contract_digest=CONTRACT_DIGEST,
